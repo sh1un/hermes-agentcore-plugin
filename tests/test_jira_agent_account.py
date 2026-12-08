@@ -18,13 +18,13 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_dm_receives_fields(self):
         client = AsyncMock()
-        table = Mock()
         card = {"key": "QA-1", "summary": "Card summary", "status": "Open"}
-        with patch("agentcore_core.jira_agent_account.lookup", return_value=(table, "request", card)):
+        with patch("agentcore_core.jira_agent_account.lookup", return_value=({"request_id": "request"}, card)), self.assertLogs("agentcore_core.jira_agent_account", level="INFO") as logs:
             await deliver(None, self.actor, self.event, "QA-1", client)
         self.assertEqual(client.chat_postMessage.await_args.kwargs["channel"], "U1")
         self.assertNotIn("Card summary", str(client.chat_postEphemeral.await_args))
-        self.assertEqual(table.update_item.call_args.kwargs["ExpressionAttributeValues"][":new"], "delivered")
+        self.assertIn("delivered", logs.output[0])
+        self.assertNotIn("Card summary", logs.output[0])
 
 
 class DelegationPolicyTests(unittest.TestCase):
@@ -43,7 +43,7 @@ class DelegationPolicyTests(unittest.TestCase):
         self.runtime.store.status.return_value.state = "connected"
         self.policy = {"enabled": True, "workspace": "T1", "members": {"U1": "subject"}, "blocked": [],
                        "issues": {"QA-1": "123"}, "cloud_id": "site", "issuer": "issuer", "user_scope": "scope",
-                       "user_client_id": "user", "audit_table": "audit", "policy_version": "v1",
+                       "user_client_id": "user", "policy_version": "v1",
                        "client_id": "machine", "client_secret": "test", "scope": "delegated/read",
                        "token_endpoint": "https://test.auth.us-east-1.amazoncognito.com/oauth2/token"}
         session = backend.session_factory.return_value
@@ -53,7 +53,6 @@ class DelegationPolicyTests(unittest.TestCase):
         claims = {"iss": "issuer", "sub": "subject", "client_id": "user", "scope": "scope", "token_use": "access"}
         encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
         backend.token.return_value = {"accessToken": f"x.{encoded}.x"}
-        self.table = session.table.return_value
         backend.http.post.return_value.json.return_value = {"access_token": "machine-token"}
         self.mcp = self.enterContext(patch("agentcore_core.jira_agent_account.call_mcp"))
         self.issue = {"id": "123", "key": "QA-1", "fields": {"summary": "A", "status": {"name": "Open"},
@@ -65,28 +64,23 @@ class DelegationPolicyTests(unittest.TestCase):
         return lookup(self.runtime, self.actor, self.event, "QA-1")
 
     def test_uses_machine_token_and_immutable_issue(self):
-        _, _, card = self.lookup()
+        with self.assertLogs("agentcore_core.jira_agent_account", level="INFO") as logs:
+            audit, card = self.lookup()
         self.assertEqual(card, {"key": "QA-1", "summary": "A", "status": "Open"})
         _, token, tool, args = self.mcp.call_args.args
         self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira___getJiraIssue", "123"))
-        self.assertEqual(self.table.put_item.call_args.kwargs["Item"]["member"], "U1")
+        self.assertEqual(audit["member"], "U1")
+        self.assertIn(audit["request_id"], logs.output[0])
+        self.assertNotIn("machine-token", logs.output[0])
 
     def test_fail_closed_before_dispatch(self):
         for change in ({"enabled": False}, {"members": {}}, {"members": {"U1": "other"}},
                        {"blocked": ["subject"]}, {"issues": {}}, {"workspace": "T2"}):
             with self.subTest(change=change), patch.dict(self.policy, change), self.assertRaises(PermissionError):
                 self.lookup()
-        self.table.put_item.side_effect = RuntimeError()
-        with self.assertRaises(RuntimeError):
-            self.lookup()
         self.mcp.assert_not_called()
 
-    def test_duplicate_and_restricted_or_moved_issue(self):
-        from botocore.exceptions import ClientError
-        self.table.put_item.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "PutItem")
-        self.assertIsNone(self.lookup())
-        self.mcp.assert_not_called()
-        self.table.put_item.side_effect = None
+    def test_restricted_or_moved_issue(self):
         for delta in ({"id": "321"}, {"key": "QA-2"}, {"fields": {}}, {"fields": {"security": "restricted"}}):
             with self.subTest(delta=delta), patch.dict(self.issue, delta), self.assertRaises((PermissionError, KeyError)):
                 self.lookup()

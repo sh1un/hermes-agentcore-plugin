@@ -102,6 +102,6 @@ requires Jira consent, the private Slack prompt offers **Connect my Jira** and
 with your own account. Selecting **Agent's Account** requests a delegated
 lookup for the displayed issue. You can also send
 `delegate jira TEST-123` in a DM, or mention the bot followed by that exact command in
-a channel. Sign in to the gateway first. The plugin checks the authenticated member, subject and issue against the configured policy, records the request before invoking the delegated tool, and deduplicates Slack retries. The bot sends the approved fields privately and labels the response as
+a channel. Sign in to the gateway first. The plugin checks the authenticated member, subject and issue against the configured policy, logs the initiating member, issue key and request ID before calling Jira, and logs the DM outcome. A retried event can produce another DM. The bot sends the approved fields privately and labels the response as
 an Agent's Account lookup. Ordinary Jira queries and personal authorization errors
 continue through the personal connection.

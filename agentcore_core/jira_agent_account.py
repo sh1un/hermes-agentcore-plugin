@@ -6,7 +6,7 @@ import json
 import time
 import re
 
-from botocore.exceptions import ClientError
+import logging
 
 from .transport import call_mcp
 
@@ -70,10 +70,8 @@ def read_card(runtime, policy, key, issue_id):
     return {"key": key, "summary": summary, "status": status}
 
 
-def record_outcome(table, request_id, previous, outcome):
-    table.update_item(Key={"request_id": request_id}, UpdateExpression="SET outcome = :new",
-                      ConditionExpression="outcome = :old",
-                      ExpressionAttributeValues={":old": previous, ":new": outcome})
+def record_outcome(audit, outcome):
+    logging.getLogger(__name__).info(json.dumps({**audit, "outcome": outcome}))
 
 
 def lookup(runtime, identity, event, key):
@@ -97,35 +95,27 @@ def lookup(runtime, identity, event, key):
     subject = approved_subject(session, token, policy, identity.member)
     origin = [identity.workspace, identity.member, channel, timestamp]
     request_id = hashlib.sha256(json.dumps(origin).encode()).hexdigest()
-    table = session.table(policy["audit_table"])
     issue_id = policy["issues"][key]
-    try:
-        table.put_item(Item={
-            "request_id": request_id, "workspace": identity.workspace, "member": identity.member,
-            "channel": channel, "message": timestamp, "dm_recipient": identity.member,
-            "cognito_sub": subject, "issue_key": key, "issue_id": issue_id, "cloud_id": policy["cloud_id"],
-            "target": "AgentAccountJira", "credential_source": "service_account", "policy_version": policy["policy_version"],
-            "created_at": int(time.time()), "outcome": "started"},
-            ConditionExpression="attribute_not_exists(request_id)")
-    except ClientError as error:
-        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return None
-        raise
+    audit = {
+        "event": "jira_agent_account_lookup", "request_id": request_id,
+        "workspace": identity.workspace, "member": identity.member, "channel": channel,
+        "message": timestamp, "dm_recipient": identity.member, "cognito_sub": subject,
+        "issue_key": key, "issue_id": issue_id, "cloud_id": policy["cloud_id"],
+        "target": "AgentAccountJira", "credential_source": "agent_account",
+        "policy_version": policy["policy_version"],
+    }
+    record_outcome(audit, "started")
     try:
         card = read_card(runtime, policy, key, issue_id)
     except Exception:
-        record_outcome(table, request_id, "started", "failed")
+        record_outcome(audit, "failed")
         raise
-    record_outcome(table, request_id, "started", "awaiting_dm")
-    return table, request_id, card
+    return audit, card
 
 
 async def deliver(runtime, identity, event, key, client):
     try:
-        reply = await asyncio.to_thread(lookup, runtime, identity, event, key)
-        if reply is None:
-            return
-        table, request_id, card = reply
+        audit, card = await asyncio.to_thread(lookup, runtime, identity, event, key)
         text = f"Agent's Account lookup · {key}\n{card['summary']}\nStatus: {card['status']}"
     except Exception:
         await client.chat_postEphemeral(channel=event["channel"], user=identity.member,
@@ -137,11 +127,11 @@ async def deliver(runtime, identity, event, key, client):
             blocks=[{"type": "section", "text": {"type": "plain_text", "text": text}}],
             unfurl_links=False, unfurl_media=False)
     except Exception:
-        await asyncio.to_thread(record_outcome, table, request_id, "awaiting_dm", "delivery_unconfirmed")
+        record_outcome(audit, "delivery_unconfirmed")
         await client.chat_postEphemeral(channel=event["channel"], user=identity.member,
                                        text="Could not confirm delivery of the private lookup.")
         return
-    await asyncio.to_thread(record_outcome, table, request_id, "awaiting_dm", "delivered")
+    record_outcome(audit, "delivered")
     if not event["channel"].startswith("D"):
         await client.chat_postEphemeral(channel=event["channel"], user=identity.member,
                                        text="Sent the result from Agent's Account by direct message.")

@@ -241,8 +241,6 @@ def enable(ctx, raw):
         class Session:
             def client(self, service, **kwargs):
                 return session.client(service, config=config, **kwargs)
-            def table(self, name):
-                return session.resource("dynamodb", config=config).Table(name)
             def get_credentials(self):
                 return session.get_credentials()
         return Session()
