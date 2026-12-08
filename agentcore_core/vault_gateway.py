@@ -63,6 +63,8 @@ def validate_settings(raw):
         raise ValueError("Use the reviewed Jira read tools")
     if "binding_role_arn" in s:
         raise ValueError("Agents must not receive binding-role credentials")
+    if s.get("jira_delegation_enabled") is True and not s.get("jira_delegation_client_secret_arn"):
+        raise ValueError("The delegation client secret ARN is required")
     return s
 
 
@@ -214,6 +216,7 @@ def enable(ctx, raw):
     from botocore.config import Config
     import httpx
     from .chat_retry import ChatRetry
+    from .jira_delegation import delegated_issue, deliver
     from .host import task_identity
     from .slack_ui import NativeConnections
     from .transport import call_mcp
@@ -238,6 +241,8 @@ def enable(ctx, raw):
         class Session:
             def client(self, service, **kwargs):
                 return session.client(service, config=config, **kwargs)
+            def table(self, name):
+                return session.resource("dynamodb", config=config).Table(name)
             def get_credentials(self):
                 return session.get_credentials()
         return Session()
@@ -257,7 +262,7 @@ def enable(ctx, raw):
         async def async_process(self, *, req, resp, next):
             body = req.body
             actions = body.get("actions") or []
-            retry = bool(actions and actions[0].get("action_id") == "hac:retry_issue")
+            retry = bool(actions and actions[0].get("action_id") in {"hac:retry_issue", "hac:delegate_issue"})
             if retry or body.get("event", {}).get("type") in ("message", "app_mention"):
                 try:
                     identity = self.identity(body, req.context)
@@ -267,6 +272,19 @@ def enable(ctx, raw):
                         if body.get("type") != "block_actions":
                             return BoltResponse(status=403, body="")
                         return await wired[0].click(identity, body, client)
+                    event = body.get("event", {})
+                    if settings.get("jira_delegation_enabled") is True:
+                        issue = delegated_issue(event, identity, req.context.get("bot_user_id"))
+                        if issue:
+                            from slack_bolt.response import BoltResponse
+                            channel = event["channel"]
+                            if (len(self.tasks) >= 32 or wired[0].adapter._early_reject_unauthorized(
+                                    identity.member, channel, channel.startswith("D"), thread_id=event.get("thread_ts"))):
+                                return BoltResponse(status=403, body="")
+                            task = asyncio.create_task(self.safe(deliver(runtime, identity, event, issue, client)))
+                            self.tasks.add(task)
+                            task.add_done_callback(self.tasks.discard)
+                            return BoltResponse(status=200, body="")
                     wired[0].observe(identity, body, client)
                 except (KeyError, ValueError, TypeError):
                     if retry:
@@ -368,7 +386,7 @@ def enable(ctx, raw):
     def wire(app, adapter):
         if wired:
             raise RuntimeError("Only one Slack adapter is supported")
-        wired.append(ChatRetry(runtime, adapter))
+        wired.append(ChatRetry(runtime, adapter, delegation_enabled=settings.get("jira_delegation_enabled") is True))
         app.use(Connections(runtime, settings["workspace_ids"]))
     def shutdown():
         http.close()

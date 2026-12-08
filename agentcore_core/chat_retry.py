@@ -9,6 +9,7 @@ from threading import Lock
 import time
 
 from slack_bolt.response import BoltResponse
+from .jira_delegation import deliver
 
 
 ISSUE = re.compile(r"(?<![\w-])([A-Z][A-Z0-9_]*-\d+)(?![\w-])", re.ASCII)
@@ -28,9 +29,10 @@ class Origin:
 
 
 class ChatRetry:
-    def __init__(self, runtime, adapter):
+    def __init__(self, runtime, adapter, *, delegation_enabled=False):
         self.runtime = runtime
         self.adapter = adapter
+        self.delegation_enabled = delegation_enabled
         self.origins = OrderedDict()
         self.lock = Lock()
         # Only the Slack event loop accesses tickets and background tasks.
@@ -116,18 +118,25 @@ class ChatRetry:
 
     async def prompt(self, origin, client, error, url):
         now = time.monotonic()
-        for key, (expires, _, _) in list(self.tickets.items()):
+        for key, (expires, *_) in list(self.tickets.items()):
             if expires <= now:
                 self.tickets.pop(key, None)
         if len(self.tickets) >= 512:
             return
         token = secrets.token_urlsafe(24)
         buttons = []
+        offer_delegation = bool(url and error == "tool_authorization_required" and self.delegation_enabled)
         if url:
             label = "Connect Jira" if error == "tool_authorization_required" else "Sign in"
             buttons.append({"type": "button", "text": {"type": "plain_text", "text": label},
                             "style": "primary", "action_id": "hac:open", "url": url})
             message = f"{label}, then retry {origin.issue}."
+            if offer_delegation:
+                buttons[0]["text"]["text"] = "Connect my Jira"
+                buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Agent's Account"},
+                                "action_id": "hac:delegate_issue", "value": token})
+                message = (f"Connect your Jira, then retry {origin.issue}. Or select Agent's Account "
+                           "to request a separate lookup. If approved, you’ll receive the result by DM.")
         else:
             message = f"The gateway is unavailable. Retry {origin.issue} in a moment."
         buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Retry lookup"},
@@ -137,10 +146,10 @@ class ChatRetry:
             {"type": "actions", "elements": buttons}])
         ts = reply.get("message_ts") or reply.get("ts")
         if ts:
-            for old, (_, previous, _) in list(self.tickets.items()):
+            for old, (_, previous, _, _) in list(self.tickets.items()):
                 if previous.key == origin.key:
                     del self.tickets[old]
-            self.tickets[token] = (now + 1200, origin, ts)
+            self.tickets[token] = (now + 1200, origin, ts, offer_delegation)
 
     async def click(self, identity, body, client):
         action = body["actions"][0]
@@ -155,13 +164,22 @@ class ChatRetry:
                 self.background(client.chat_postEphemeral(channel=channel, user=identity.member,
                     text="This retry has expired or was already used. Ask for the issue again."))
             return BoltResponse(status=200, body="")
-        _, origin, prompt_ts = ticket
+        _, origin, prompt_ts, offer_delegation = ticket
+        delegate = action.get("action_id") == "hac:delegate_issue"
         if identity != origin.identity or channel != origin.channel or container.get("message_ts") != prompt_ts:
+            return BoltResponse(status=403, body="")
+        if delegate and (not offer_delegation or not self.delegation_enabled or
+                         self.adapter._early_reject_unauthorized(identity.member, channel, channel.startswith("D"),
+                                                                 thread_id=origin.thread or None)):
             return BoltResponse(status=403, body="")
         if len(self.tasks) >= 32:
             return BoltResponse(status=429, body="Busy")
         del self.tickets[token]
-        self.background(self.retry(origin, client, action.get("action_ts")))
+        if delegate:
+            self.background(deliver(self.runtime, identity, {"channel": channel, "ts": origin.message},
+                                    origin.issue, client))
+        else:
+            self.background(self.retry(origin, client, action.get("action_ts")))
         return BoltResponse(status=200, body="")
 
     async def retry(self, origin, client, action_ts):

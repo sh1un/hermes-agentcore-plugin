@@ -44,8 +44,8 @@ class ChatRetryTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         return result
 
-    async def click(self, token, who=None, channel="CTEST", msg="prompt"):
-        return await self.chat.click(who or self.alice, {"actions": [{"value": token, "action_ts": "31"}],
+    async def click(self, token, who=None, channel="CTEST", msg="prompt", action="hac:retry_issue"):
+        return await self.chat.click(who or self.alice, {"actions": [{"value": token, "action_ts": "31", "action_id": action}],
             "channel": {"id": channel}, "container": {"message_ts": msg}}, self.client)
 
     async def test_login_then_consent_then_resume_issue_after_site_discovery(self):
@@ -94,6 +94,36 @@ class ChatRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_tool(), {"result": "ok"})
         self.runtime.connect.assert_called_once_with(self.alice, "gateway")
         self.client.chat_postEphemeral.assert_not_awaited()
+
+    async def test_consent_choice_delegates_only_after_original_user_clicks(self):
+        deliver = self.enterContext(patch("agentcore_core.chat_retry.deliver", new_callable=AsyncMock))
+        self.turn()
+        self.chat.delegation_enabled = True
+        self.runtime.execute.return_value = {"error": "tool_authorization_required"}
+        await self.run_tool()
+        prompt = self.client.chat_postEphemeral.await_args.kwargs
+        connect, delegate, retry = prompt["blocks"][1]["elements"]
+        self.assertEqual(connect["url"], self.runtime.portal_url)
+        self.assertEqual(retry["action_id"], "hac:retry_issue")
+        self.assertEqual(delegate["action_id"], "hac:delegate_issue")
+        token = delegate["value"]
+        deliver.assert_not_awaited()
+        self.assertEqual((await self.click(token, self.bob, action=delegate["action_id"])).status, 403)
+        self.assertEqual((await self.click(token, action=delegate["action_id"])).status, 200)
+        await self.click(token, action=delegate["action_id"])
+        await self.drain()
+        deliver.assert_awaited_once_with(self.runtime, self.alice, {"channel": "CTEST", "ts": "11"},
+                                         "TEST-1", self.client)
+        self.adapter.handle_message.assert_not_awaited()
+
+    async def test_other_prompt_cannot_be_reused_for_delegation(self):
+        self.turn()
+        for enabled, error in ((False, "tool_authorization_required"), (True, "service_unavailable")):
+            self.chat.delegation_enabled = enabled
+            self.runtime.execute.return_value = {"error": error}
+            await self.run_tool()
+            token, = self.chat.tickets
+            self.assertEqual((await self.click(token, action="hac:delegate_issue")).status, 403)
 
     async def test_dm_service_failure_expiry_and_missing_context(self):
         self.turn(channel="DTEST", thread="")

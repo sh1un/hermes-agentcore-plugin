@@ -92,3 +92,16 @@ The plugin never forwards one-time OAuth URLs or state from Gateway errors.
 Image builds validate plugin pins against the pinned Hermes project, including its optional dependencies, before installing packages. They use Hermes' lock-aware installer and preserve its declared overrides. A standalone dependency check is insufficient: it can pass while Hermes later rejects the plugin's project requirements.
 
 After validation, the image retains the plugin's source project metadata as `pyproject.build.toml`. The runtime payload is a prebuilt directory plugin, so Hermes does not treat it as a new source workspace or reinstall dependencies at startup. Builds reject a native doctor result that reports an out-of-sync environment.
+
+### Delegated Jira lookup
+
+A platform operator can enable `jira_delegation_enabled = true` in a Vault Gateway
+configuration after configuring a dedicated machine client and enforcing tool isolation on the shared Gateway. Set `jira_delegation_client_secret_arn` to the machine client secret ARN. When a single-issue lookup
+requires Jira consent, the private Slack prompt offers **Connect my Jira** and
+**Agent's Account**. After connecting, select **Retry lookup** to continue
+with your own account. Selecting **Agent's Account** requests a delegated
+lookup for the displayed issue. You can also send
+`delegate jira TEST-123` in a DM, or mention the bot followed by that exact command in
+a channel. Sign in to the gateway first. The plugin checks the authenticated member, subject and issue against the configured policy, records the request before invoking the delegated tool, and deduplicates Slack retries. The bot sends the approved fields privately and labels the response as
+an Agent's Account lookup. Ordinary Jira queries and personal authorization errors
+continue through the personal connection.
