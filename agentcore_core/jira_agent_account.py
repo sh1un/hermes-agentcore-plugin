@@ -26,6 +26,17 @@ def delegated_issue(event, identity, bot_user_id):
     return match.group(1) if match else None
 
 
+def workflow_mention(settings, identity, event, bot_user_id):
+    return (settings.get("jira_agent_account_enabled") is True
+            and identity.workspace in settings["workspace_ids"]
+            and event.get("type") == "app_mention"
+            and event.get("subtype") in (None, "bot_message")
+            and event.get("user") == identity.member
+            and bot_user_id and identity.member != bot_user_id
+            and f"<@{bot_user_id}>" in event.get("text", "")
+            and settings.get("jira_workflow_channels", {}).get(identity.member) == event["channel"])
+
+
 def approved_subject(session, token, policy):
     user = session.client("cognito-idp").get_user(AccessToken=token)
     subject = next(a["Value"] for a in user["UserAttributes"] if a["Name"] == "sub")
@@ -74,17 +85,20 @@ def record_outcome(audit, outcome):
     logging.getLogger(__name__).info(json.dumps({**audit, "outcome": outcome}))
 
 
-def lookup(runtime, identity, event, key):
+def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
     backend = runtime.backend
     channel, timestamp = event["channel"], event["ts"]
+    workflow = workflow_bot_user_id is not None
+    if workflow and not workflow_mention(backend.settings, identity, event, workflow_bot_user_id):
+        raise PermissionError("Unapproved workflow")
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key, re.ASCII)
             or backend.settings.get("jira_agent_account_enabled") is not True
             or identity.workspace not in backend.settings["workspace_ids"]
-            or identity.member not in backend.settings["allowed_users"]
+            or (not workflow and identity.member not in backend.settings["allowed_users"])
             or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
             or not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", timestamp)
             or not 0 <= time.time() - float(timestamp) < 1200
-            or runtime.store.status(identity, "gateway").state != "connected"):
+            or (not workflow and runtime.store.status(identity, "gateway").state != "connected")):
         raise PermissionError("Delegation unavailable")
     session = backend.session_factory()
     secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_agent_account_client_secret_arn"])
@@ -92,14 +106,16 @@ def lookup(runtime, identity, event, key):
     if (policy["enabled"] is not True or policy["workspace"] != identity.workspace
             or "issues" in policy or "members" in policy):
         raise PermissionError("Delegation unavailable")
-    token = backend.token(identity, runtime.providers["gateway"])["accessToken"]
-    subject = approved_subject(session, token, policy)
+    actor = {"trigger": "workflow_mention"}
+    if not workflow:
+        token = backend.token(identity, runtime.providers["gateway"])["accessToken"]
+        actor = {"dm_recipient": identity.member, "cognito_sub": approved_subject(session, token, policy)}
     origin = [identity.workspace, identity.member, channel, timestamp]
     request_id = hashlib.sha256(json.dumps(origin).encode()).hexdigest()
     audit = {
         "event": "jira_agent_account_lookup", "request_id": request_id,
         "workspace": identity.workspace, "member": identity.member, "channel": channel,
-        "message": timestamp, "dm_recipient": identity.member, "cognito_sub": subject,
+        "message": timestamp, **actor,
         "issue_key": key, "cloud_id": policy["cloud_id"],
         "target": "AgentAccountJira", "credential_source": "agent_account",
     }
@@ -134,3 +150,23 @@ async def deliver(runtime, identity, event, key, client):
     if not event["channel"].startswith("D"):
         await client.chat_postEphemeral(channel=event["channel"], user=identity.member,
                                        text="Sent the result from Agent's Account by direct message.")
+
+
+async def deliver_workflow(runtime, identity, event, bot_user_id, client):
+    keys = set(re.findall(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-[1-9][0-9]*(?![A-Za-z0-9_])", event["text"]))
+    thread = {"channel": event["channel"], "thread_ts": event.get("thread_ts") or event["ts"]}
+    if len(keys) != 1:
+        await client.chat_postMessage(**thread, text="Include one Jira issue key for this lookup.")
+        return
+    try:
+        audit, card = await asyncio.to_thread(lookup, runtime, identity, event, keys.pop(),
+                                              workflow_bot_user_id=bot_user_id)
+    except Exception as error:
+        logging.getLogger(__name__).warning("Workflow lookup failed (%s)", type(error).__name__)
+        await client.chat_postMessage(**thread, text="Agent's Account could not read this issue.")
+        return
+    text = f"Agent's Account lookup · {card['key']}\n{card['summary']}\nStatus: {card['status']}"
+    await client.chat_postMessage(**thread, text="Agent's Account lookup",
+                                  blocks=[{"type": "section", "text": {"type": "plain_text", "text": text}}],
+                                  unfurl_links=False, unfurl_media=False)
+    record_outcome(audit, "delivered")

@@ -216,7 +216,7 @@ def enable(ctx, raw):
     from botocore.config import Config
     import httpx
     from .chat_retry import ChatRetry
-    from .jira_agent_account import delegated_issue, deliver
+    from .jira_agent_account import delegated_issue, deliver, deliver_workflow, workflow_mention
     from .host import task_identity
     from .slack_ui import NativeConnections
     from .transport import call_mcp
@@ -263,6 +263,19 @@ def enable(ctx, raw):
             retry = bool(actions and actions[0].get("action_id") in {"hac:retry_issue", "hac:delegate_issue"})
             if retry or body.get("event", {}).get("type") in ("message", "app_mention"):
                 try:
+                    event = body.get("event", {})
+                    if event.get("type") == "app_mention" and settings.get("jira_workflow_channels"):
+                        sender = super().identity(body, req.context)
+                        bot_user_id = req.context.get("bot_user_id")
+                        if workflow_mention(settings, sender, event, bot_user_id):
+                            from slack_bolt.response import BoltResponse
+                            if len(self.tasks) >= 32:
+                                return BoltResponse(status=503, body="")
+                            task = asyncio.create_task(self.safe(deliver_workflow(
+                                runtime, sender, event, bot_user_id, req.context["client"])))
+                            self.tasks.add(task)
+                            task.add_done_callback(self.tasks.discard)
+                            return BoltResponse(status=200, body="")
                     identity = self.identity(body, req.context)
                     client = req.context["client"]
                     if retry:

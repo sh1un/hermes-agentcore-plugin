@@ -87,6 +87,21 @@ class DelegationPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.lookup()
 
+    def test_workflow_requires_exact_authenticated_mention(self):
+        from agentcore_core.jira_agent_account import lookup
+        self.runtime.backend.settings.update(jira_workflow_channels={"U1": "C1"}, allowed_users=[])
+        event = dict(self.event, user="U1", type="app_mention", text="<@U2> check QA-1")
+        for change in ({"user": "U3"}, {"channel": "C2"}, {"type": "message"},
+                       {"subtype": "message_changed"}, {"text": "check QA-1"}):
+            with self.subTest(change=change), self.assertRaises(PermissionError):
+                lookup(self.runtime, self.actor, {**event, **change}, "QA-1", workflow_bot_user_id="U2")
+        self.mcp.assert_not_called()
+        audit, card = lookup(self.runtime, self.actor, event, "QA-1", workflow_bot_user_id="U2")
+        self.assertEqual(card["key"], "QA-1")
+        self.assertEqual(audit["trigger"], "workflow_mention")
+        self.runtime.backend.token.assert_not_called()
+        self.runtime.store.status.assert_not_called()
+
     def test_moved_or_malformed_issue(self):
         for delta in ({"key": "QA-2"}, {"fields": {}}):
             with self.subTest(delta=delta), patch.dict(self.issue, delta), self.assertRaises((PermissionError, KeyError)):
