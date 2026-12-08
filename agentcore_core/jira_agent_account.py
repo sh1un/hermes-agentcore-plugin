@@ -26,12 +26,12 @@ def delegated_issue(event, identity, bot_user_id):
     return match.group(1) if match else None
 
 
-def approved_subject(session, token, policy, member):
+def approved_subject(session, token, policy):
     user = session.client("cognito-idp").get_user(AccessToken=token)
     subject = next(a["Value"] for a in user["UserAttributes"] if a["Name"] == "sub")
     payload = token.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    if (not subject or subject != policy["members"].get(member) or subject in policy["blocked"]
+    if (not subject or subject in policy["blocked"]
             or claims.get("sub") != subject or claims.get("iss") != policy["issuer"]
             or claims.get("token_use") != "access" or claims.get("client_id") != policy["user_client_id"]
             or policy["user_scope"] not in claims.get("scope", "").split()):
@@ -39,7 +39,7 @@ def approved_subject(session, token, policy, member):
     return subject
 
 
-def read_card(runtime, policy, key, issue_id):
+def read_card(runtime, policy, key):
     backend = runtime.backend
     domain = re.escape(backend.region)
     if not re.fullmatch(r"https://[a-z0-9-]+\.auth\." + domain + r"\.amazoncognito\.com/oauth2/token",
@@ -52,7 +52,7 @@ def read_card(runtime, policy, key, issue_id):
     if not isinstance(token, str) or not token:
         raise PermissionError("Machine authorization failed")
     result = call_mcp(runtime.providers["gateway"], token, "AgentAccountJira___getJiraIssue", {
-        "cloudId": policy["cloud_id"], "issueIdOrKey": issue_id, "fields": ["summary", "status", "security"]})
+        "cloudId": policy["cloud_id"], "issueIdOrKey": key, "fields": ["summary", "status"]})
     if result.get("isError"):
         raise ValueError("Delegated lookup failed")
     issue = result.get("structuredContent")
@@ -62,7 +62,7 @@ def read_card(runtime, policy, key, issue_id):
             raise ValueError("Unexpected issue response")
         issue = json.loads(content[0]["text"])
     fields = issue["fields"]
-    if issue["id"] != issue_id or issue["key"] != key or fields["security"] is not None:
+    if issue["key"] != key:
         raise PermissionError("Delegation unavailable")
     summary, status = fields["summary"], fields["status"]["name"]
     if not all(isinstance(v, str) and 0 < len(v) <= 512 for v in (summary, status)):
@@ -77,7 +77,8 @@ def record_outcome(audit, outcome):
 def lookup(runtime, identity, event, key):
     backend = runtime.backend
     channel, timestamp = event["channel"], event["ts"]
-    if (backend.settings.get("jira_agent_account_enabled") is not True
+    if (not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key, re.ASCII)
+            or backend.settings.get("jira_agent_account_enabled") is not True
             or identity.workspace not in backend.settings["workspace_ids"]
             or identity.member not in backend.settings["allowed_users"]
             or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
@@ -89,24 +90,22 @@ def lookup(runtime, identity, event, key):
     secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_agent_account_client_secret_arn"])
     policy = json.loads(secret["SecretString"])
     if (policy["enabled"] is not True or policy["workspace"] != identity.workspace
-            or not policy["issues"].get(key) or identity.member not in policy["members"]):
+            or "issues" in policy or "members" in policy):
         raise PermissionError("Delegation unavailable")
     token = backend.token(identity, runtime.providers["gateway"])["accessToken"]
-    subject = approved_subject(session, token, policy, identity.member)
+    subject = approved_subject(session, token, policy)
     origin = [identity.workspace, identity.member, channel, timestamp]
     request_id = hashlib.sha256(json.dumps(origin).encode()).hexdigest()
-    issue_id = policy["issues"][key]
     audit = {
         "event": "jira_agent_account_lookup", "request_id": request_id,
         "workspace": identity.workspace, "member": identity.member, "channel": channel,
         "message": timestamp, "dm_recipient": identity.member, "cognito_sub": subject,
-        "issue_key": key, "issue_id": issue_id, "cloud_id": policy["cloud_id"],
+        "issue_key": key, "cloud_id": policy["cloud_id"],
         "target": "AgentAccountJira", "credential_source": "agent_account",
-        "policy_version": policy["policy_version"],
     }
     record_outcome(audit, "started")
     try:
-        card = read_card(runtime, policy, key, issue_id)
+        card = read_card(runtime, policy, key)
     except Exception:
         record_outcome(audit, "failed")
         raise

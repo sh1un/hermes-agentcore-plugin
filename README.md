@@ -98,10 +98,10 @@ After validation, the image retains the plugin's source project metadata as `pyp
 A platform operator can enable `jira_agent_account_enabled = true` in a Vault Gateway
 configuration after configuring a dedicated machine client and enforcing tool isolation on the shared Gateway. Set `jira_agent_account_client_secret_arn` to the machine client secret ARN. When a single-issue lookup
 requires Jira consent, the private Slack prompt offers **Connect my Jira** and
-**Agent's Account**. After connecting, select **Retry lookup** to continue
-with your own account. Selecting **Agent's Account** requests a delegated
+**Use Agent’s Account**. After connecting, select **Retry lookup** to continue
+with your own account. Selecting **Use Agent’s Account** requests a delegated
 lookup for the displayed issue. You can also send
 `delegate jira TEST-123` in a DM, or mention the bot followed by that exact command in
-a channel. Sign in to the gateway first. The plugin checks the authenticated member, subject and issue against the configured policy, logs the initiating member, issue key and request ID before calling Jira, and logs the DM outcome. A retried event can produce another DM. The bot sends the approved fields privately and labels the response as
+a channel. Sign in to the gateway first. If the personal issue read fails at Jira, the member can also choose **Use Agent’s Account**. Jira determines which issues this account can read. The plugin verifies workspace membership, sign-in and blocked subjects, logs the initiating member, issue key and request ID before calling Jira, and logs the DM outcome. A retried event can produce another DM. The bot sends the approved fields privately and labels the response as
 an Agent's Account lookup. Ordinary Jira queries and personal authorization errors
 continue through the personal connection.

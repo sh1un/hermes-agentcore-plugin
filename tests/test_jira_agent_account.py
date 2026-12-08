@@ -41,9 +41,9 @@ class DelegationPolicyTests(unittest.TestCase):
         backend.region = "us-east-1"
         self.runtime.providers = {"gateway": Mock()}
         self.runtime.store.status.return_value.state = "connected"
-        self.policy = {"enabled": True, "workspace": "T1", "members": {"U1": "subject"}, "blocked": [],
-                       "issues": {"QA-1": "123"}, "cloud_id": "site", "issuer": "issuer", "user_scope": "scope",
-                       "user_client_id": "user", "policy_version": "v1",
+        self.policy = {"enabled": True, "workspace": "T1", "blocked": [],
+                       "cloud_id": "site", "issuer": "issuer", "user_scope": "scope",
+                       "user_client_id": "user",
                        "client_id": "machine", "client_secret": "test", "scope": "delegated/read",
                        "token_endpoint": "https://test.auth.us-east-1.amazoncognito.com/oauth2/token"}
         session = backend.session_factory.return_value
@@ -63,12 +63,12 @@ class DelegationPolicyTests(unittest.TestCase):
         from agentcore_core.jira_agent_account import lookup
         return lookup(self.runtime, self.actor, self.event, "QA-1")
 
-    def test_uses_machine_token_and_immutable_issue(self):
+    def test_uses_machine_token_and_requested_key(self):
         with self.assertLogs("agentcore_core.jira_agent_account", level="INFO") as logs:
             audit, card = self.lookup()
         self.assertEqual(card, {"key": "QA-1", "summary": "A", "status": "Open"})
         _, token, tool, args = self.mcp.call_args.args
-        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira___getJiraIssue", "123"))
+        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira___getJiraIssue", "QA-1"))
         self.assertEqual(audit["member"], "U1")
         self.assertIn(audit["request_id"], logs.output[0])
         self.assertNotIn("machine-token", logs.output[0])
@@ -80,7 +80,14 @@ class DelegationPolicyTests(unittest.TestCase):
                 self.lookup()
         self.mcp.assert_not_called()
 
-    def test_restricted_or_moved_issue(self):
-        for delta in ({"id": "321"}, {"key": "QA-2"}, {"fields": {}}, {"fields": {"security": "restricted"}}):
+    def test_jira_controls_issue_security(self):
+        self.issue["fields"]["security"] = {"name": "Engineering"}
+        self.assertEqual(self.lookup()[1]["key"], "QA-1")
+        self.mcp.return_value = {"isError": True}
+        with self.assertRaises(ValueError):
+            self.lookup()
+
+    def test_moved_or_malformed_issue(self):
+        for delta in ({"key": "QA-2"}, {"fields": {}}):
             with self.subTest(delta=delta), patch.dict(self.issue, delta), self.assertRaises((PermissionError, KeyError)):
                 self.lookup()

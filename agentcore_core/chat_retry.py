@@ -73,7 +73,10 @@ class ChatRetry:
     def execute(self, identity, tool, arguments):
         result = self.runtime.execute(identity, "gateway", tool, arguments)
         error = result.get("error")
-        if error not in ("connection_required", "tool_authorization_required", "service_unavailable"):
+        prompt_errors = {"tool_authorization_required", "service_unavailable"}
+        if tool == "getJiraIssue" and self.delegation_enabled:
+            prompt_errors.add("downstream_error")
+        if error != "connection_required" and error not in prompt_errors:
             return result
         match = self.lookup(identity)
         if not match:
@@ -90,7 +93,7 @@ class ChatRetry:
             if not url:
                 result = self.runtime.execute(identity, "gateway", tool, arguments)
                 error = result.get("error")
-                if error not in ("tool_authorization_required", "service_unavailable"):
+                if error not in prompt_errors:
                     return result
         if error == "tool_authorization_required":
             url = self.runtime.portal_url
@@ -125,7 +128,7 @@ class ChatRetry:
             return
         token = secrets.token_urlsafe(24)
         buttons = []
-        offer_delegation = bool(url and error == "tool_authorization_required" and self.delegation_enabled)
+        offer_delegation = self.delegation_enabled and error in ("tool_authorization_required", "downstream_error")
         if url:
             label = "Connect Jira" if error == "tool_authorization_required" else "Sign in"
             buttons.append({"type": "button", "text": {"type": "plain_text", "text": label},
@@ -133,12 +136,14 @@ class ChatRetry:
             message = f"{label}, then retry {origin.issue}."
             if offer_delegation:
                 buttons[0]["text"]["text"] = "Connect my Jira"
-                buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Agent's Account"},
-                                "action_id": "hac:delegate_issue", "value": token})
-                message = (f"Connect your Jira, then retry {origin.issue}. Or select Agent's Account "
-                           "to request a separate lookup. If approved, you’ll receive the result by DM.")
+        elif offer_delegation:
+            message = f"Your Jira connection could not read {origin.issue}."
         else:
             message = f"The gateway is unavailable. Retry {origin.issue} in a moment."
+        if offer_delegation:
+            buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Use Agent’s Account"},
+                            "action_id": "hac:delegate_issue", "value": token})
+            message += " Choose Use Agent’s Account to try this issue with the agent’s Jira permissions and receive the result by DM."
         buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Retry lookup"},
                         "action_id": "hac:retry_issue", "value": token})
         reply = await self.private(client, origin, text=message, blocks=[

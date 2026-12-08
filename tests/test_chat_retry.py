@@ -116,6 +116,20 @@ class ChatRetryTests(unittest.IsolatedAsyncioTestCase):
                                          "TEST-1", self.client)
         self.adapter.handle_message.assert_not_awaited()
 
+    async def test_failed_personal_issue_read_offers_agent_account(self):
+        self.turn()
+        self.chat.delegation_enabled = True
+        self.runtime.execute.return_value = {"error": "downstream_error"}
+        deliver = self.enterContext(patch("agentcore_core.chat_retry.deliver", new_callable=AsyncMock))
+        result = self.chat.execute(self.alice, "getJiraIssue", {"issueIdOrKey": "TEST-1"})
+        await self.drain()
+        self.assertEqual(result["status"], "action_required")
+        token, = self.chat.tickets
+        deliver.assert_not_awaited()
+        await self.click(token, action="hac:delegate_issue")
+        await self.drain()
+        deliver.assert_awaited_once()
+
     async def test_other_prompt_cannot_be_reused_for_delegation(self):
         self.turn()
         for enabled, error in ((False, "tool_authorization_required"), (True, "service_unavailable")):
