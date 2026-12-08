@@ -102,7 +102,21 @@ class DelegationPolicyTests(unittest.TestCase):
         self.runtime.backend.token.assert_not_called()
         self.runtime.store.status.assert_not_called()
 
+    def test_wrapped_issue_and_text_fallback(self):
+        import json
+        for result in ({"structuredContent": {"issue": self.issue}},
+                       {"structuredContent": {}, "content": [{"type": "text", "text": json.dumps(self.issue)}]}):
+            self.mcp.return_value = result
+            self.assertEqual(self.lookup()[1], {"key": "QA-1", "summary": "A", "status": "Open"})
+
+    def test_upstream_error_contains_no_issue_data(self):
+        self.mcp.return_value = {"structuredContent": {"errorMessages": ["private upstream message"]}}
+        with self.assertLogs("agentcore_core.jira_agent_account", level="WARNING") as logs:
+            with self.assertRaisesRegex(ValueError, "upstream_error_envelope"):
+                self.lookup()
+        self.assertNotIn("private upstream message", str(logs.output))
+
     def test_moved_or_malformed_issue(self):
         for delta in ({"key": "QA-2"}, {"fields": {}}):
-            with self.subTest(delta=delta), patch.dict(self.issue, delta), self.assertRaises((PermissionError, KeyError)):
+            with self.subTest(delta=delta), patch.dict(self.issue, delta), self.assertRaises((PermissionError, ValueError)):
                 self.lookup()

@@ -66,18 +66,46 @@ def read_card(runtime, policy, key):
         "cloudId": policy["cloud_id"], "issueIdOrKey": key, "fields": ["summary", "status"]})
     if result.get("isError"):
         raise ValueError("Delegated lookup failed")
+    return parse_issue_result(result, key)
+
+
+class IssueResponseError(ValueError):
+    """A safe diagnostic label. Never include upstream text or field values."""
+
+
+def parse_issue_result(result, key):
     issue = result.get("structuredContent")
-    if issue is None:
-        content = result["content"]
-        if len(content) != 1 or content[0].get("type") != "text":
-            raise ValueError("Unexpected issue response")
-        issue = json.loads(content[0]["text"])
-    fields = issue["fields"]
+    if issue is None or issue == {}:
+        content = result.get("content")
+        if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+            raise IssueResponseError("content_shape")
+        block = content[0]
+        if block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise IssueResponseError("content_type")
+        try:
+            issue = json.loads(block["text"])
+        except ValueError:
+            raise IssueResponseError("content_not_json") from None
+    if not isinstance(issue, dict):
+        raise IssueResponseError("issue_object_missing")
+    if "error" in issue or issue.get("errorMessages"):
+        raise IssueResponseError("upstream_error_envelope")
+    if "issue" in issue and "key" not in issue:
+        issue = issue["issue"]
+    if not isinstance(issue, dict) or "key" not in issue:
+        raise IssueResponseError("issue_key_missing")
     if issue["key"] != key:
         raise PermissionError("Delegation unavailable")
-    summary, status = fields["summary"], fields["status"]["name"]
-    if not all(isinstance(v, str) and 0 < len(v) <= 512 for v in (summary, status)):
-        raise ValueError("Unexpected issue fields")
+    fields = issue.get("fields")
+    if not isinstance(fields, dict):
+        raise IssueResponseError("fields_missing")
+    summary = fields.get("summary")
+    status = fields.get("status")
+    if not isinstance(summary, str) or not 0 < len(summary) <= 512:
+        raise IssueResponseError("summary_invalid")
+    if not isinstance(status, dict) or not isinstance(status.get("name"), str) or not 0 < len(status["name"]) <= 512:
+        raise IssueResponseError("status_name_invalid")
+    status = status["name"]
     return {"key": key, "summary": summary, "status": status}
 
 
@@ -122,6 +150,10 @@ def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
     record_outcome(audit, "started")
     try:
         card = read_card(runtime, policy, key)
+    except IssueResponseError as error:
+        logging.getLogger(__name__).warning("Agent account issue response: %s", error)
+        record_outcome(audit, "failed")
+        raise
     except Exception:
         record_outcome(audit, "failed")
         raise
@@ -161,6 +193,9 @@ async def deliver_workflow(runtime, identity, event, bot_user_id, client):
     try:
         audit, card = await asyncio.to_thread(lookup, runtime, identity, event, keys.pop(),
                                               workflow_bot_user_id=bot_user_id)
+    except IssueResponseError:
+        await client.chat_postMessage(**thread, text="The Jira tool returned a response without a readable issue.")
+        return
     except Exception as error:
         logging.getLogger(__name__).warning("Workflow lookup failed (%s)", type(error).__name__)
         await client.chat_postMessage(**thread, text="Agent's Account could not read this issue.")
