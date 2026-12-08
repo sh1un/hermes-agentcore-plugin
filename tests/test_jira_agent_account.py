@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from agentcore_core.connections import SlackIdentity
-from agentcore_core.jira_delegation import delegated_issue, deliver
+from agentcore_core.jira_agent_account import delegated_issue, deliver
 
 
 class DelegationTests(unittest.IsolatedAsyncioTestCase):
@@ -20,7 +20,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         table = Mock()
         card = {"key": "QA-1", "summary": "Card summary", "status": "Open"}
-        with patch("agentcore_core.jira_delegation.lookup", return_value=(table, "request", card)):
+        with patch("agentcore_core.jira_agent_account.lookup", return_value=(table, "request", card)):
             await deliver(None, self.actor, self.event, "QA-1", client)
         self.assertEqual(client.chat_postMessage.await_args.kwargs["channel"], "U1")
         self.assertNotIn("Card summary", str(client.chat_postEphemeral.await_args))
@@ -36,8 +36,8 @@ class DelegationPolicyTests(unittest.TestCase):
         self.actor = SlackIdentity("T1", "U1")
         self.event = {"channel": "C1", "ts": f"{time.time()-1:.6f}"}
         backend = self.runtime.backend
-        backend.settings = {"jira_delegation_enabled": True, "workspace_ids": ["T1"], "allowed_users": ["U1"],
-                            "jira_delegation_client_secret_arn": "secret"}
+        backend.settings = {"jira_agent_account_enabled": True, "workspace_ids": ["T1"], "allowed_users": ["U1"],
+                            "jira_agent_account_client_secret_arn": "secret"}
         backend.region = "us-east-1"
         self.runtime.providers = {"gateway": Mock()}
         self.runtime.store.status.return_value.state = "connected"
@@ -55,20 +55,20 @@ class DelegationPolicyTests(unittest.TestCase):
         backend.token.return_value = {"accessToken": f"x.{encoded}.x"}
         self.table = session.table.return_value
         backend.http.post.return_value.json.return_value = {"access_token": "machine-token"}
-        self.mcp = self.enterContext(patch("agentcore_core.jira_delegation.call_mcp"))
+        self.mcp = self.enterContext(patch("agentcore_core.jira_agent_account.call_mcp"))
         self.issue = {"id": "123", "key": "QA-1", "fields": {"summary": "A", "status": {"name": "Open"},
                                                                "security": None, "description": "hidden"}}
         self.mcp.return_value = {"structuredContent": self.issue}
 
     def lookup(self):
-        from agentcore_core.jira_delegation import lookup
+        from agentcore_core.jira_agent_account import lookup
         return lookup(self.runtime, self.actor, self.event, "QA-1")
 
     def test_uses_machine_token_and_immutable_issue(self):
         _, _, card = self.lookup()
         self.assertEqual(card, {"key": "QA-1", "summary": "A", "status": "Open"})
         _, token, tool, args = self.mcp.call_args.args
-        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "DelegatedJira___getJiraIssue", "123"))
+        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira___getJiraIssue", "123"))
         self.assertEqual(self.table.put_item.call_args.kwargs["Item"]["member"], "U1")
 
     def test_fail_closed_before_dispatch(self):

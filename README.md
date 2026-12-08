@@ -95,8 +95,8 @@ After validation, the image retains the plugin's source project metadata as `pyp
 
 ### Delegated Jira lookup
 
-A platform operator can enable `jira_delegation_enabled = true` in a Vault Gateway
-configuration after configuring a dedicated machine client and enforcing tool isolation on the shared Gateway. Set `jira_delegation_client_secret_arn` to the machine client secret ARN. When a single-issue lookup
+A platform operator can enable `jira_agent_account_enabled = true` in a Vault Gateway
+configuration after configuring a dedicated machine client and enforcing tool isolation on the shared Gateway. Set `jira_agent_account_client_secret_arn` to the machine client secret ARN. When a single-issue lookup
 requires Jira consent, the private Slack prompt offers **Connect my Jira** and
 **Agent's Account**. After connecting, select **Retry lookup** to continue
 with your own account. Selecting **Agent's Account** requests a delegated

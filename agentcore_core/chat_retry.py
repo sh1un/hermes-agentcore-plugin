@@ -9,7 +9,7 @@ from threading import Lock
 import time
 
 from slack_bolt.response import BoltResponse
-from .jira_delegation import deliver
+from .jira_agent_account import deliver
 
 
 ISSUE = re.compile(r"(?<![\w-])([A-Z][A-Z0-9_]*-\d+)(?![\w-])", re.ASCII)

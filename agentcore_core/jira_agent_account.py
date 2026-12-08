@@ -51,7 +51,7 @@ def read_card(runtime, policy, key, issue_id):
     token = response.json()["access_token"]
     if not isinstance(token, str) or not token:
         raise PermissionError("Machine authorization failed")
-    result = call_mcp(runtime.providers["gateway"], token, "DelegatedJira___getJiraIssue", {
+    result = call_mcp(runtime.providers["gateway"], token, "AgentAccountJira___getJiraIssue", {
         "cloudId": policy["cloud_id"], "issueIdOrKey": issue_id, "fields": ["summary", "status", "security"]})
     if result.get("isError"):
         raise ValueError("Delegated lookup failed")
@@ -79,7 +79,7 @@ def record_outcome(table, request_id, previous, outcome):
 def lookup(runtime, identity, event, key):
     backend = runtime.backend
     channel, timestamp = event["channel"], event["ts"]
-    if (backend.settings.get("jira_delegation_enabled") is not True
+    if (backend.settings.get("jira_agent_account_enabled") is not True
             or identity.workspace not in backend.settings["workspace_ids"]
             or identity.member not in backend.settings["allowed_users"]
             or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
@@ -88,7 +88,7 @@ def lookup(runtime, identity, event, key):
             or runtime.store.status(identity, "gateway").state != "connected"):
         raise PermissionError("Delegation unavailable")
     session = backend.session_factory()
-    secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_delegation_client_secret_arn"])
+    secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_agent_account_client_secret_arn"])
     policy = json.loads(secret["SecretString"])
     if (policy["enabled"] is not True or policy["workspace"] != identity.workspace
             or not policy["issues"].get(key) or identity.member not in policy["members"]):
@@ -104,7 +104,7 @@ def lookup(runtime, identity, event, key):
             "request_id": request_id, "workspace": identity.workspace, "member": identity.member,
             "channel": channel, "message": timestamp, "dm_recipient": identity.member,
             "cognito_sub": subject, "issue_key": key, "issue_id": issue_id, "cloud_id": policy["cloud_id"],
-            "target": "DelegatedJira", "credential_source": "service_account", "policy_version": policy["policy_version"],
+            "target": "AgentAccountJira", "credential_source": "service_account", "policy_version": policy["policy_version"],
             "created_at": int(time.time()), "outcome": "started"},
             ConditionExpression="attribute_not_exists(request_id)")
     except ClientError as error:

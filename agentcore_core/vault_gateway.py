@@ -63,7 +63,7 @@ def validate_settings(raw):
         raise ValueError("Use the reviewed Jira read tools")
     if "binding_role_arn" in s:
         raise ValueError("Agents must not receive binding-role credentials")
-    if s.get("jira_delegation_enabled") is True and not s.get("jira_delegation_client_secret_arn"):
+    if s.get("jira_agent_account_enabled") is True and not s.get("jira_agent_account_client_secret_arn"):
         raise ValueError("The delegation client secret ARN is required")
     return s
 
@@ -216,7 +216,7 @@ def enable(ctx, raw):
     from botocore.config import Config
     import httpx
     from .chat_retry import ChatRetry
-    from .jira_delegation import delegated_issue, deliver
+    from .jira_agent_account import delegated_issue, deliver
     from .host import task_identity
     from .slack_ui import NativeConnections
     from .transport import call_mcp
@@ -273,7 +273,7 @@ def enable(ctx, raw):
                             return BoltResponse(status=403, body="")
                         return await wired[0].click(identity, body, client)
                     event = body.get("event", {})
-                    if settings.get("jira_delegation_enabled") is True:
+                    if settings.get("jira_agent_account_enabled") is True:
                         issue = delegated_issue(event, identity, req.context.get("bot_user_id"))
                         if issue:
                             from slack_bolt.response import BoltResponse
@@ -386,7 +386,7 @@ def enable(ctx, raw):
     def wire(app, adapter):
         if wired:
             raise RuntimeError("Only one Slack adapter is supported")
-        wired.append(ChatRetry(runtime, adapter, delegation_enabled=settings.get("jira_delegation_enabled") is True))
+        wired.append(ChatRetry(runtime, adapter, delegation_enabled=settings.get("jira_agent_account_enabled") is True))
         app.use(Connections(runtime, settings["workspace_ids"]))
     def shutdown():
         http.close()
