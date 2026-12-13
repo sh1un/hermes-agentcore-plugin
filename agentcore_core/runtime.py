@@ -1,4 +1,4 @@
-"""Native-only OAuth lifecycle and model-facing read-only dispatch."""
+"""Native OAuth lifecycle and per-user tool dispatch."""
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
@@ -141,6 +141,10 @@ class Runtime:
                 or set(arguments) != allowed[tool]
                 or any(not isinstance(v, str) or not v or len(v) > 256 for v in arguments.values())):
             return {"error": "invalid_arguments"}
+        return self._dispatch(identity, name, tool, arguments)
+
+    def _dispatch(self, identity, name, tool, arguments):
+        """Run a validated request under the current connection generation."""
         with self.lock:
             try:
                 provider = self.providers[name]
@@ -152,6 +156,8 @@ class Runtime:
                         # Never expose SDK URLs or errors to the model.
                         raise ConnectionRejected("Connection required")
                     value = self.transport(provider, token, tool, arguments)
+                    if value == {"error": "tool_unavailable"}:
+                        return value
                     if value.get("isError"):
                         return {"error": "downstream_error"}
                     encoded = json.dumps(value)
@@ -160,7 +166,8 @@ class Runtime:
                     # Defense against an upstream unexpectedly echoing auth metadata.
                     if any(secret in encoded for secret in (token, "authorizationUrl",
                             "workloadAccessToken", "refreshToken", "confirmation_code",
-                            "identities/oauth2/authorize", "HAC-")):
+                            "identities/oauth2/authorize", "HAC-", "authorization_url",
+                            "access_token", "refresh_token", "client_secret", "accessToken")):
                         return {"error": "unsafe_result"}
                     return {"result": value}
                 return self.store.dispatch(identity, name, generation, call)

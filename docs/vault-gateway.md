@@ -55,6 +55,29 @@ Authorization links stay in native Slack UI; model tools receive no OAuth data.
 After a task restart, connect again to reuse the existing Vault grant. Sign out
 blocks local tool calls but does not revoke Cognito or Jira authorizations.
 
+## Discover a personal Jira target
+
+Set a top-level key in the vault config, before any TOML tables:
+
+```toml
+gateway_tool_target = "ExampleJira"
+```
+
+Use the exact name of a trusted Gateway target configured for user OAuth.
+Do not select a machine account target. The Gateway may expose additional
+tools after a sync, including writes. Review the target scopes and Gateway
+policy before enabling discovery. Omit this key to keep the original read helper.
+
+The Slack toolset adds `agentcore_gateway`. Start with `{"action":"list"}`, then
+`{"action":"describe","tool":"getJiraIssue"}` to see the current input schema.
+Use `{"action":"call","tool":"getJiraIssue","arguments":{"cloudId":"example","issueIdOrKey":"TEST-123"}}`
+if that tool and those fields are available. Use unprefixed names.
+
+Each operation lists the selected target using the current user's connection.
+Calls use that same MCP session and do not replay on failure. If a write times
+out, verify the change before trying again. The separate issue read helper uses
+the selected target and retains the private Slack retry flow.
+
 ## Read a Jira issue from Slack
 
 Ask for one issue by key, for example “Read TEST-123.” If sign-in is required,

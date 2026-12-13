@@ -3,6 +3,8 @@ import asyncio
 import logging
 import re
 
+from .catalog import CatalogRequest, discover
+
 
 LOG = logging.getLogger("agentcore.gateway")
 
@@ -13,7 +15,7 @@ class ToolAuthorizationRequired(Exception):
 
 def diagnostic(stage, outcome, *, status=None, code=None, request_id=None, protocol=None):
     """Operator-only allowlisted metadata. Never log exceptions or response bodies."""
-    fields = {"stage": stage if stage in {"connect", "initialize", "call_tool", "filter"} else "other",
+    fields = {"stage": stage if stage in {"connect", "initialize", "list_tools", "call_tool", "filter"} else "other",
               "outcome": outcome if outcome in {"ok", "failed", "rejected", "timeout"} else "other"}
     if type(status) is int and 100 <= status <= 599:
         fields["http_status"] = status
@@ -47,10 +49,18 @@ async def _call(provider, token, tool, arguments):
                     stage = "initialize"
                     initialized = await session.initialize()
                     diagnostic(stage, "ok", protocol=initialized.protocol_version)
+                    if isinstance(tool, CatalogRequest):
+                        stage = "list_tools"
+                        selected = await discover(session, tool)
+                        if isinstance(selected, dict):
+                            return selected
+                        tool = selected
                     stage = "call_tool"
                     result = await session.call_tool(tool, arguments)
                     diagnostic(stage, "failed" if result.is_error else "ok")
-                    return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    # MCP _meta belongs to the client, not the language model.
+                    return result.model_dump(mode="json", by_alias=True, exclude_none=True,
+                                             include={"content", "structured_content", "is_error"})
     except BaseException as error:
         # Task groups can wrap RPC errors. Keep only integer codes, never messages/data.
         pending = [error]

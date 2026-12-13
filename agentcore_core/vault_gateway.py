@@ -13,6 +13,7 @@ import time
 from weakref import WeakValueDictionary
 from urllib.parse import urlsplit
 
+from .catalog import CatalogRequest, register_catalog, validate_target
 from .connections import LazyStore, Store, SlackIdentity, ConnectionRejected
 from .runtime import AgentCore, Pending, Provider, Runtime
 
@@ -59,6 +60,10 @@ def validate_settings(raw):
             or any(not isinstance(scope, str) or not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]{1,256}", scope) for scope in scopes)
             or len(set(scopes)) != len(scopes)):
         raise ValueError("Configure explicit OAuth scopes supplied by the platform operator")
+    if "gateway_tool_target" in s:
+        validate_target(s["gateway_tool_target"])
+        if "tools" in s:
+            raise ValueError("Choose either discovery or a static mapping")
     if s.get("tools", TOOLS) != TOOLS:
         raise ValueError("Use the reviewed Jira read tools")
     if "binding_role_arn" in s:
@@ -198,10 +203,13 @@ class GatewayRuntime(Runtime):
     def confirm(self, *args):
         raise ConnectionRejected("Binding is hosted by the platform")
 
-    def execute(self, identity, name, tool, arguments):
+    def catalog(self, identity, request, arguments):
+        return self._dispatch(identity, "gateway", request, arguments)
+
+    def _dispatch(self, identity, name, tool, arguments):
         with self.lock:
             previous = self.store.status(identity, name).state
-            result = super().execute(identity, name, tool, arguments)
+            result = super()._dispatch(identity, name, tool, arguments)
             if result.get("error") == "tool_authorization_required" and self.portal_url:
                 # Only the fixed, validated portal entry URL is returned. Never
                 # forward the RPC error's one-time authorization URL or state.
@@ -249,8 +257,16 @@ def enable(ctx, raw):
     store = LazyStore(lambda: Store(Path(settings["data_dir"]).expanduser() / "connections.sqlite",
                   settings["region"] + ":" + settings["workload"], frozenset({"gateway"})))
     provider = Provider("gateway", settings["credential_provider"], settings["gateway_url"], tuple(settings["scopes"]))
+    target = settings.get("gateway_tool_target")
+
     def transport(provider, token, tool, arguments):
-        return call_mcp(provider, token, TOOLS[tool], arguments)
+        # The legacy read helper and Slack retry use the same personal target.
+        if isinstance(tool, CatalogRequest):
+            if not target or tool.target != target:
+                raise ValueError("Invalid discovery target")
+        else:
+            tool = CatalogRequest(target, "call", tool) if target else TOOLS[tool]
+        return call_mcp(provider, token, tool, arguments)
     runtime = GatewayRuntime(store, CognitoVault(settings, session_factory, http), transport, [provider],
                              portal_url=settings["portal_url"])
 
@@ -404,13 +420,20 @@ def enable(ctx, raw):
         store.close()
     atexit.register(shutdown)
     ctx.register_platform_handler("slack", wire)
+    def requester():
+        identity = task_identity(settings["workspace_ids"])
+        if identity.member not in settings["allowed_users"]:
+            raise ValueError("Unapproved user")
+        return identity
+
+    if target:
+        register_catalog(ctx, target, requester, runtime)
+
     def execute(args, **kwargs):
         try:
             if not isinstance(args, dict) or set(args) != {"tool", "arguments"}:
                 return json.dumps({"error": "invalid_arguments"})
-            identity = task_identity(settings["workspace_ids"])
-            if identity.member not in settings["allowed_users"]:
-                raise ValueError("Unapproved user")
+            identity = requester()
             if wired:
                 return json.dumps(wired[0].execute(identity, args["tool"], args["arguments"]))
             return json.dumps(runtime.execute(identity, "gateway", args["tool"], args["arguments"]))
