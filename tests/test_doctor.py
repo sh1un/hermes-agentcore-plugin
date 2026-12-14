@@ -1,9 +1,13 @@
 """Exercise unavailable-tool diagnostics without credentials or a Hermes runtime."""
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 import json
+import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from agentcore_core.doctor import report
+from agentcore_core.doctor import report, run
 
 
 class DoctorTests(unittest.TestCase):
@@ -13,14 +17,25 @@ class DoctorTests(unittest.TestCase):
         selector = Mock(return_value=["terminal", "agentcore"] if selected else ["terminal"])
         definitions = Mock(return_value=[{"function": {"name": "agentcore_jira_read"}}] if visible else [])
         result = report("/private/settings.toml" if configured else None,
-                        {"secret": "must-not-appear"}, registry, selector, definitions)
+                        {"secret": "must-not-appear"}, registry, selector, definitions,
+                        tools=("agentcore_jira_read",) if configured else ())
         self.assertNotIn("must-not-appear", json.dumps(result))
         self.assertNotIn("/private/settings.toml", json.dumps(result))
         return result, selector, definitions
 
+    def test_gateway_without_jira(self):
+        registry = Mock()
+        registry.get_entry.side_effect = lambda name: object() if name == "agentcore_gateway" else None
+        result = report("settings.toml", {}, registry, Mock(return_value=["agentcore"]),
+                        Mock(return_value=[{"function": {"name": "agentcore_gateway"}}]), tools=("agentcore_gateway",))
+        self.assertTrue(result["registered"])
+        self.assertTrue(result["slack_catalog_contains_tool"])
+
     def test_missing_configuration_is_not_reported_as_healthy(self):
         result, selector, definitions = self.check(configured=False)
         self.assertEqual(result["configuration"], "missing")
+        self.assertFalse(result["registered"])
+        self.assertEqual(result["missing_registrations"], [])
         self.assertFalse(result["slack_catalog_contains_tool"])
         selector.assert_not_called()
         definitions.assert_not_called()
@@ -44,3 +59,59 @@ class DoctorTests(unittest.TestCase):
         definitions.assert_called_once_with(enabled_toolsets=["agentcore", "terminal"],
                                             quiet_mode=True, skip_tool_search_assembly=True)
         self.assertEqual(result["scope"], "current_process_and_profile_only")
+
+
+class DoctorCommandTests(unittest.TestCase):
+    def invoke(self, settings, registered, visible):
+        registry = Mock()
+        registry.get_entry.side_effect = lambda name: object() if name in registered else None
+        modules = {
+            "hermes_cli.config": SimpleNamespace(load_config_readonly=lambda: {}),
+            "hermes_cli.tools_config": SimpleNamespace(_get_platform_tools=lambda *_: ["agentcore"]),
+            "tools.registry": SimpleNamespace(registry=registry),
+            "model_tools": SimpleNamespace(get_tool_definitions=lambda **_: [
+                {"function": {"name": name}} for name in visible
+            ]),
+        }
+        path = "/private/settings.toml"
+        ctx = Mock()
+        ctx.get_config.return_value = path
+        stream = BytesIO((settings + '\nsecret = "must-not-appear"').encode())
+        output = StringIO()
+        code = 0
+        with patch.dict(sys.modules, modules), patch("builtins.open", return_value=stream), redirect_stdout(output):
+            try:
+                run(ctx, SimpleNamespace())
+            except SystemExit as exc:
+                code = exc.code
+        self.assertNotIn("must-not-appear", output.getvalue())
+        self.assertNotIn(path, output.getvalue())
+        return code, json.loads(output.getvalue().splitlines()[1])
+
+    def test_default_vault_profile_checks_only_the_gateway(self):
+        gateway = ("agentcore_gateway",)
+        code, result = self.invoke('mode = "vault_gateway"', gateway, gateway)
+        self.assertEqual(code, 0)
+        self.assertTrue(result["discovery_visible"])
+
+    def test_configured_shortcut_must_be_registered_and_visible(self):
+        settings = 'mode = "vault_gateway"\ngateway_discovery = true\njira_read_target = "Example"'
+        gateway = ("agentcore_gateway",)
+        both = gateway + ("agentcore_jira_read",)
+        for registered, visible in [(gateway, both), (both, gateway), (both, both)]:
+            with self.subTest(registered=registered, visible=visible):
+                code, result = self.invoke(settings, registered, visible)
+                self.assertEqual(code, 0 if registered == visible else 1)
+                self.assertEqual(result["registered"], registered == both)
+                self.assertEqual(result["slack_catalog_contains_tool"], visible == both)
+                self.assertEqual(result["missing_registrations"], sorted(set(both) - set(registered)))
+                self.assertEqual(result["missing_from_slack"], sorted(set(both) - set(visible)))
+                self.assertTrue(result["discovery_registered"])
+                self.assertTrue(result["discovery_visible"])
+
+    def test_legacy_modes_do_not_load_vault_configuration(self):
+        shortcut = ("agentcore_jira_read",)
+        for mode in ["direct", "portal"]:
+            code, result = self.invoke(f'mode = "{mode}"', shortcut, shortcut)
+            self.assertEqual(code, 0)
+            self.assertNotIn("discovery_visible", result)

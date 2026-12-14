@@ -11,6 +11,7 @@ from botocore.credentials import Credentials
 from botocore.session import get_session
 from botocore.validate import validate_parameters
 
+from agentcore_core.jira_tools import READ_ARGUMENTS
 from agentcore_core.connections import Store, SlackIdentity, ConnectionRejected
 from agentcore_core.vault_gateway import CognitoVault, GatewayRuntime, Provider, validate_settings
 from agentcore_core.transport import ToolAuthorizationRequired
@@ -127,7 +128,7 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.now = [0]
         self.runtime = GatewayRuntime(self.store, self.backend, self.transport,
             [Provider("gateway", "provider", settings()["gateway_url"], SCOPES)], clock=lambda: self.now[0],
-            portal_url=settings()["portal_url"])
+            portal_url=settings()["portal_url"], read_arguments=READ_ARGUMENTS)
         self.alice, self.bob = SlackIdentity("TTEST", "UALICE"), SlackIdentity("TTEST", "UBOB")
         self.uri = "urn:ietf:params:oauth:request_uri:pending"
         self.url = "https://bedrock-agentcore.ap-southeast-1.amazonaws.com/identities/oauth2/authorize?request_uri=" + self.uri
@@ -281,8 +282,13 @@ class HostTests(unittest.TestCase):
             config = Path(directory) / "vault.toml"
             lines = [f"{k} = {json.dumps(v)}" for k, v in raw.items() if not isinstance(v, dict)]
             lines += ["[custom_parameters]", 'identity_provider = "Google"']
+            # The static mapping is an explicit opt-in to the old read-only contract.
+            lines += ["[tools]", 'getJiraIssue = "JiraRovoTarget___getJiraIssue"',
+                      'getAccessibleAtlassianResources = "JiraRovoTarget___getAccessibleAtlassianResources"']
             config.write_text("\n".join(lines))
             runtime = host.enable(ctx, config)
+            ctx.register_tool.assert_called_once()
+            self.assertEqual(ctx.register_tool.call_args.kwargs["name"], "agentcore_jira_read")
             store_factory.assert_not_called()
             try:
                 app = Mock()

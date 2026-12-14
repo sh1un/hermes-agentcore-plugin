@@ -27,8 +27,11 @@ def page(*names, cursor=None):
     ], next_cursor=cursor)
 
 
-class CatalogTests(unittest.TestCase):
+class CatalogFixture(unittest.TestCase):
     def setUp(self):
+        self.enable_catalog(gateway_tool_target="ExampleJira")
+
+    def enable_catalog(self, **options):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.alice = SlackIdentity("TTEST", "UALICE")
@@ -51,14 +54,16 @@ class CatalogTests(unittest.TestCase):
         self.enterContext(patch("mcp.ClientSession")).return_value.__aenter__.return_value = self.session
         self.http = self.enterContext(patch("httpx2.AsyncClient"))
         ctx = Mock()
-        self.runtime = enable(ctx, dict(settings(), data_dir=tmp.name, gateway_tool_target="ExampleJira"))
+        self.runtime = enable(ctx, dict(settings(), data_dir=tmp.name, **options))
         self.addCleanup(self.runtime.store.close)
         self.runtime.backend.token = Mock(side_effect=lambda identity, *a, **kw: {"accessToken": "test-" + identity.member})
         self.runtime.connect(self.alice, "gateway")
         handlers = {c.kwargs["name"]: c.kwargs["handler"] for c in ctx.register_tool.call_args_list}
-        self.read = handlers["agentcore_jira_read"]
+        self.read = handlers.get("agentcore_jira_read")
         self.execute = handlers["agentcore_gateway"]
 
+
+class CatalogTests(CatalogFixture):
     def test_list_across_pages_and_describe_without_private_metadata(self):
         self.session.list_tools.side_effect = [
             page("Other___hidden", "ExampleJira___search", cursor="next"),
@@ -98,12 +103,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([c.kwargs["headers"]["Authorization"] for c in self.http.call_args_list],
                          ["Bearer test-UALICE", "Bearer test-UBOB"])
 
-    def test_retry_helper_uses_personal_target_and_stays_read_only(self):
-        self.session.list_tools.return_value = page("ExampleJira___getJiraIssue")
-        args = {"cloudId": "site", "issueIdOrKey": "TEST-1"}
-        self.assertIn("result", json.loads(self.read({"tool": "getJiraIssue", "arguments": args})))
-        self.assertIn("invalid_arguments", self.read({"tool": "createJiraIssue", "arguments": args}))
-        self.session.call_tool.assert_awaited_once_with("ExampleJira___getJiraIssue", args)
+    def test_single_target_does_not_enable_a_shortcut(self):
+        self.assertIsNone(self.read)
 
     def test_untrusted_routing_and_missing_identity(self):
         for target in ["AgentAccountJira", "Example___Other", "", True]:
@@ -142,3 +143,65 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("private", response)
         self.assertIn("tool_authorization_required", response)
         self.session.call_tool.assert_not_awaited()
+
+
+class GatewayOnlyTests(CatalogFixture):
+    def setUp(self):
+        self.enable_catalog(gateway_discovery=True)
+
+    def test_gateway_without_issue_shortcut(self):
+        self.assertIsNone(self.read)
+        self.session.list_tools.return_value = page("Files___search")
+        self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"], ["Files___search"])
+
+    def test_operator_configured_login_provider(self):
+        validate_settings(dict(settings(), custom_parameters={"identity_provider": "ExampleSSO"}))
+        with self.assertRaises(ValueError):
+            validate_settings(dict(settings(), custom_parameters={"identity_provider": "invalid&state=other"}))
+
+    def test_no_implicit_jira_routing(self):
+        with self.assertRaisesRegex(ValueError, "jira_read_target"):
+            validate_settings(dict(settings(), gateway_discovery=True, jira_agent_account_enabled=True))
+
+
+class SingleTargetShortcutTests(CatalogFixture):
+    def setUp(self):
+        self.enable_catalog(gateway_tool_target="ExampleJira", jira_read_target="ExampleJira")
+
+    def test_retry_helper_uses_personal_target_and_stays_read_only(self):
+        self.session.list_tools.return_value = page("ExampleJira___getJiraIssue")
+        args = {"cloudId": "site", "issueIdOrKey": "TEST-1"}
+        self.assertIn("result", json.loads(self.read({"tool": "getJiraIssue", "arguments": args})))
+        self.assertIn("invalid_arguments", self.read({"tool": "createJiraIssue", "arguments": args}))
+        self.session.call_tool.assert_awaited_once_with("ExampleJira___getJiraIssue", args)
+
+
+class MultiTargetTests(CatalogFixture):
+    def setUp(self):
+        self.enable_catalog(gateway_discovery=True, jira_read_target="ExampleJira")
+
+    def test_read_shortcut(self):
+        self.session.list_tools.return_value = page("Other___getJiraIssue", "ExampleJira___getJiraIssue")
+        args = {"cloudId": "site", "issueIdOrKey": "TEST-123"}
+        self.assertIn("result", json.loads(self.read({"tool": "getJiraIssue", "arguments": args})))
+        self.session.call_tool.assert_awaited_once_with("ExampleJira___getJiraIssue", args)
+
+    def test_cross_target(self):
+        self.session.list_tools.side_effect = [
+            page("Files___search", "AgentAccountJira___getJiraIssue", cursor="next"),
+            page("Chat___search"), page("Files___search"), page("Chat___search"),
+            page("Files___search")]
+        self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"],
+                         ["Chat___search", "Files___search"])
+        self.assertIn("inputSchema", self.execute({"action": "describe", "tool": "Files___search"}))
+        request = {"action": "call", "tool": "Chat___search", "arguments": {}}
+        self.assertIn("result", json.loads(self.execute(request)))
+        self.assertIn("tool_unavailable", self.execute(request))
+        for name in ["search", "AgentAccountJira___getJiraIssue"]:
+            self.assertIn("invalid_arguments", self.execute(dict(request, tool=name)))
+        self.session.call_tool.assert_awaited_once_with("Chat___search", {})
+
+    def test_ambiguous_config(self):
+        for options in ({"gateway_tool_target": "Files"}, {"jira_read_target": "AgentAccountJira"}):
+            with self.assertRaises(ValueError):
+                validate_settings(dict(settings(), gateway_discovery=True, **options))

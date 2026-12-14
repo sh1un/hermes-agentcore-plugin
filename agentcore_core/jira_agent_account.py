@@ -3,11 +3,11 @@ import asyncio
 import base64
 import hashlib
 import json
-import time
-import re
-
 import logging
+import re
+import time
 
+from .jira_tools import AGENT_ACCOUNT_TARGET
 from .transport import call_mcp
 
 
@@ -62,7 +62,7 @@ def read_card(runtime, policy, key):
     token = response.json()["access_token"]
     if not isinstance(token, str) or not token:
         raise PermissionError("Machine authorization failed")
-    result = call_mcp(runtime.providers["gateway"], token, "AgentAccountJira___getJiraIssue", {
+    result = call_mcp(runtime.providers["gateway"], token, f"{AGENT_ACCOUNT_TARGET}___getJiraIssue", {
         "cloudId": policy["cloud_id"], "issueIdOrKey": key, "fields": ["summary", "status"]})
     if result.get("isError"):
         raise ValueError("Delegated lookup failed")
@@ -145,7 +145,7 @@ def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
         "workspace": identity.workspace, "member": identity.member, "channel": channel,
         "message": timestamp, **actor,
         "issue_key": key, "cloud_id": policy["cloud_id"],
-        "target": "AgentAccountJira", "credential_source": "agent_account",
+        "target": AGENT_ACCOUNT_TARGET, "credential_source": "agent_account",
     }
     record_outcome(audit, "started")
     try:

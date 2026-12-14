@@ -4,24 +4,24 @@ The platform hosts session binding. This plugin has no callback listener and no
 permission to complete OAuth sessions. All authorization artifacts stay native.
 """
 import atexit
-import asyncio
 import json
 from pathlib import Path
 import re
 import secrets
 import time
-from weakref import WeakValueDictionary
 from urllib.parse import urlsplit
 
-from .catalog import CatalogRequest, register_catalog, validate_target
+from .catalog import CatalogRequest, register_catalog
+from .gateway_config import resolve_tools
 from .connections import LazyStore, Store, SlackIdentity, ConnectionRejected
 from .runtime import AgentCore, Pending, Provider, Runtime
 
-TOOLS = {"getAccessibleAtlassianResources": "JiraRovoTarget___getAccessibleAtlassianResources",
-         "getJiraIssue": "JiraRovoTarget___getJiraIssue"}
+
+def configured_tools(settings):
+    return resolve_tools(settings).names
 
 
-def validate_settings(raw):
+def _validate(raw):
     s = dict(raw)
     required = ("region", "workload", "credential_provider", "agent_role_arn", "return_url",
                 "binding_api_url", "gateway_url", "portal_url", "workspace_ids", "allowed_users", "data_dir", "scopes")
@@ -53,24 +53,22 @@ def validate_settings(raw):
             + re.escape(s["region"]) + r"\.amazonaws\.com", gateway.hostname)):
         raise ValueError("Expected the regional Gateway endpoint")
     params = s.setdefault("custom_parameters", {})
-    if not isinstance(params, dict) or set(params) - {"identity_provider"} or any(v != "Google" for v in params.values()):
-        raise ValueError("Only a stable Google login hint is supported")
+    if not isinstance(params, dict) or set(params) - {"identity_provider"} or any(
+            not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", v) for v in params.values()):
+        raise ValueError("Configure a stable identity provider name")
     scopes = s["scopes"]
     if (not isinstance(scopes, list) or not 1 <= len(scopes) <= 32 or "openid" not in scopes
             or any(not isinstance(scope, str) or not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]{1,256}", scope) for scope in scopes)
             or len(set(scopes)) != len(scopes)):
         raise ValueError("Configure explicit OAuth scopes supplied by the platform operator")
-    if "gateway_tool_target" in s:
-        validate_target(s["gateway_tool_target"])
-        if "tools" in s:
-            raise ValueError("Choose either discovery or a static mapping")
-    if s.get("tools", TOOLS) != TOOLS:
-        raise ValueError("Use the reviewed Jira read tools")
     if "binding_role_arn" in s:
         raise ValueError("Agents must not receive binding-role credentials")
-    if s.get("jira_agent_account_enabled") is True and not s.get("jira_agent_account_client_secret_arn"):
-        raise ValueError("The delegation client secret ARN is required")
-    return s
+    return s, resolve_tools(s)
+
+
+def validate_settings(raw):
+    settings, _ = _validate(raw)
+    return settings
 
 
 class CognitoVault(AgentCore):
@@ -115,8 +113,8 @@ class CognitoVault(AgentCore):
 
 
 class GatewayRuntime(Runtime):
-    def __init__(self, store, backend, transport, providers, clock=time.monotonic, *, portal_url=None):
-        super().__init__(store, backend, transport, providers, clock)
+    def __init__(self, store, backend, transport, providers, clock=time.monotonic, *, portal_url=None, read_arguments=None):
+        super().__init__(store, backend, transport, providers, clock, read_arguments=read_arguments)
         self.portal_url = portal_url
 
     def connect(self, identity, name):
@@ -223,13 +221,11 @@ def enable(ctx, raw):
     import boto3
     from botocore.config import Config
     import httpx
-    from .chat_retry import ChatRetry
-    from .jira_agent_account import delegated_issue, deliver, deliver_workflow, workflow_mention
     from .host import task_identity
-    from .slack_ui import NativeConnections
+    from .gateway_ui import GatewayConnections
     from .transport import call_mcp
     from gateway import session_context as sc
-    settings = validate_settings(raw)
+    settings, tools = _validate(raw)
     if not callable(getattr(ctx, "register_platform_handler", None)) or any(key not in getattr(sc, "_VAR_MAP", {}) for key in (
             "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SCOPE_ID", "HERMES_SESSION_USER_ID", "HERMES_CRON_SESSION")):
         raise RuntimeError("Hermes native platform handlers and task-local identity are required")
@@ -257,190 +253,48 @@ def enable(ctx, raw):
     store = LazyStore(lambda: Store(Path(settings["data_dir"]).expanduser() / "connections.sqlite",
                   settings["region"] + ":" + settings["workload"], frozenset({"gateway"})))
     provider = Provider("gateway", settings["credential_provider"], settings["gateway_url"], tuple(settings["scopes"]))
-    target = settings.get("gateway_tool_target")
 
     def transport(provider, token, tool, arguments):
-        # The legacy read helper and Slack retry use the same personal target.
         if isinstance(tool, CatalogRequest):
-            if not target or tool.target != target:
-                raise ValueError("Invalid discovery target")
+            if (not tools.discovery or tool.target != tools.target
+                    or tool.excluded_targets != tools.excluded_targets):
+                raise ValueError("Invalid discovery route")
+        elif tools.shortcut:
+            tool = tools.shortcut.route(tool)
         else:
-            tool = CatalogRequest(target, "call", tool) if target else TOOLS[tool]
+            raise ValueError("No read shortcut configured")
         return call_mcp(provider, token, tool, arguments)
-    runtime = GatewayRuntime(store, CognitoVault(settings, session_factory, http), transport, [provider],
-                             portal_url=settings["portal_url"])
 
-    class Connections(NativeConnections):
-        connection_actions = NativeConnections.connection_actions | {"hac:reauthenticate"}
+    runtime = GatewayRuntime(
+        store, CognitoVault(settings, session_factory, http), transport, [provider],
+        portal_url=settings["portal_url"],
+        read_arguments=tools.shortcut.read_arguments if tools.shortcut else None,
+    )
 
-        async def async_process(self, *, req, resp, next):
-            body = req.body
-            actions = body.get("actions") or []
-            retry = bool(actions and actions[0].get("action_id") in {"hac:retry_issue", "hac:delegate_issue"})
-            if retry or body.get("event", {}).get("type") in ("message", "app_mention"):
-                try:
-                    event = body.get("event", {})
-                    if event.get("type") == "app_mention" and settings.get("jira_workflow_channels"):
-                        sender = super().identity(body, req.context)
-                        bot_user_id = req.context.get("bot_user_id")
-                        if workflow_mention(settings, sender, event, bot_user_id):
-                            from slack_bolt.response import BoltResponse
-                            if len(self.tasks) >= 32:
-                                return BoltResponse(status=503, body="")
-                            task = asyncio.create_task(self.safe(deliver_workflow(
-                                runtime, sender, event, bot_user_id, req.context["client"])))
-                            self.tasks.add(task)
-                            task.add_done_callback(self.tasks.discard)
-                            return BoltResponse(status=200, body="")
-                    identity = self.identity(body, req.context)
-                    client = req.context["client"]
-                    if retry:
-                        from slack_bolt.response import BoltResponse
-                        if body.get("type") != "block_actions":
-                            return BoltResponse(status=403, body="")
-                        return await wired[0].click(identity, body, client)
-                    event = body.get("event", {})
-                    if settings.get("jira_agent_account_enabled") is True:
-                        issue = delegated_issue(event, identity, req.context.get("bot_user_id"))
-                        if issue:
-                            from slack_bolt.response import BoltResponse
-                            channel = event["channel"]
-                            if (len(self.tasks) >= 32 or wired[0].adapter._early_reject_unauthorized(
-                                    identity.member, channel, channel.startswith("D"), thread_id=event.get("thread_ts"))):
-                                return BoltResponse(status=403, body="")
-                            task = asyncio.create_task(self.safe(deliver(runtime, identity, event, issue, client)))
-                            self.tasks.add(task)
-                            task.add_done_callback(self.tasks.discard)
-                            return BoltResponse(status=200, body="")
-                    wired[0].observe(identity, body, client)
-                except (KeyError, ValueError, TypeError):
-                    if retry:
-                        from slack_bolt.response import BoltResponse
-                        return BoltResponse(status=403, body="")
-            return await super().async_process(req=req, resp=resp, next=next)
-
-        def identity(self, body, context):
-            identity = super().identity(body, context)
-            if identity.member not in settings["allowed_users"]:
-                raise ValueError("Unapproved Slack member")
-            return identity
-
-        def __init__(self, runtime, workspaces):
-            super().__init__(runtime, workspaces)
-            self.watchers = {}
-            self.publish_locks = WeakValueDictionary()
-
-        async def watch(self, client, pending):
-            delay = 3
-            try:
-                while True:
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 15)
-                    try:
-                        outcome = await asyncio.to_thread(runtime.poll_binding, pending)
-                    except Exception:
-                        if runtime.clock() < pending.expires:
-                            continue
-                        outcome = "ended"
-                    if outcome != "waiting":
-                        notice = "" if outcome == "connected" else "Sign-in ended. Start again to continue."
-                        await self.home(client, pending.identity, notice)
-                        return
-            finally:
-                if self.watchers.get(pending.identity) is asyncio.current_task():
-                    self.watchers.pop(pending.identity)
-
-        async def home(self, client, identity, notice="", url=None, active=None):
-            lock = self.publish_locks.setdefault(identity, asyncio.Lock())
-            async with lock:
-                await self.publish_home(client, identity, notice)
-
-        async def publish_home(self, client, identity, notice):
-            state, pending = await asyncio.to_thread(runtime.home_state, identity)
-            def plain(label):
-                return {"type": "plain_text", "text": label}
-            def button(label, action, style=None, **options):
-                element = {"type": "button", "text": plain(label), "action_id": "hac:" + action,
-                           "value": "gateway", **options}
-                if style:
-                    element["style"] = style
-                return element
-            def confirm(label, message):
-                return {"title": plain(label + "?"), "text": plain(message), "confirm": plain(label),
-                        "deny": plain("Keep current session"), "style": "danger"}
-
-            if pending:
-                message = "Finish signing in with your browser. This page updates automatically."
-                buttons = [button("Open sign-in", "open", "primary", url=pending.url),
-                           button("Cancel sign-in", "disconnect", "danger")]
-            elif state == "connected":
-                message = "Signed in. Manage your tool authorizations in the portal."
-                buttons = [button("Tools Consent Portal", "open", "primary", url=settings["portal_url"]),
-                           button("Sign in again", "reauthenticate", confirm=confirm("Sign in again",
-                                  "Restart browser verification for your account.")),
-                           button("Sign out", "disconnect", "danger", confirm=confirm("Sign out",
-                                  "Close your connection on this agent. Your provider authorizations stay active."))]
-            else:
-                message = notice or "Sign in to use gateway tools."
-                buttons = [button("Sign in", "connect", "primary")]
-            blocks = [{"type": "header", "text": plain("Gateway Connections")},
-                      {"type": "section", "text": plain(message)}, {"type": "actions", "elements": buttons}]
-            await client.views_publish(user_id=identity.member, view={"type": "home", "blocks": blocks})
-            current = self.watchers.get(identity)
-            if pending and (not current or current.get_name() != str(pending.generation)):
-                if current and current is not asyncio.current_task():
-                    current.cancel()
-                self.watchers[identity] = asyncio.create_task(self.safe(self.watch(client, pending)),
-                                                            name=str(pending.generation))
-            elif not pending and current and current is not asyncio.current_task():
-                current.cancel()
-
-        async def action(self, client, identity, name, action, trigger):
-            try:
-                if action == "hac:connect":
-                    await asyncio.to_thread(runtime.connect, identity, name)
-                elif action == "hac:reauthenticate":
-                    await asyncio.to_thread(runtime.reauthenticate, identity, name)
-                elif action == "hac:disconnect":
-                    await asyncio.to_thread(runtime.disconnect, identity, name)
-                else:
-                    raise ValueError("Unsupported action")
-                await self.home(client, identity)
-            except Exception:
-                await self.home(client, identity, "Sign-in failed or expired. Start again.")
-
-    wired = []
-    def wire(app, adapter):
-        if wired:
-            raise RuntimeError("Only one Slack adapter is supported")
-        wired.append(ChatRetry(runtime, adapter, delegation_enabled=settings.get("jira_agent_account_enabled") is True))
-        app.use(Connections(runtime, settings["workspace_ids"]))
     def shutdown():
         http.close()
         store.close()
     atexit.register(shutdown)
-    ctx.register_platform_handler("slack", wire)
+
     def requester():
         identity = task_identity(settings["workspace_ids"])
         if identity.member not in settings["allowed_users"]:
             raise ValueError("Unapproved user")
         return identity
 
-    if target:
-        register_catalog(ctx, target, requester, runtime)
+    if tools.discovery:
+        register_catalog(ctx, tools.target, requester, runtime, excluded_targets=tools.excluded_targets)
 
-    def execute(args, **kwargs):
-        try:
-            if not isinstance(args, dict) or set(args) != {"tool", "arguments"}:
-                return json.dumps({"error": "invalid_arguments"})
-            identity = requester()
-            if wired:
-                return json.dumps(wired[0].execute(identity, args["tool"], args["arguments"]))
-            return json.dumps(runtime.execute(identity, "gateway", args["tool"], args["arguments"]))
-        except Exception:
-            return json.dumps({"error": "identity_unavailable"})
-    ctx.register_tool(name="agentcore_jira_read", toolset="agentcore", handler=execute,
-        schema={"name": "agentcore_jira_read", "description": "Read Jira through AgentCore Gateway as the current Slack user. If tool_authorization_required is returned, show the authorization_portal_url link and ask the user to connect Jira / Atlassian, then retry. If action_required is returned, tell the user to use the private Slack buttons or open app Home and ask again.",
-            "parameters": {"type": "object", "additionalProperties": False, "required": ["tool", "arguments"],
-                "properties": {"tool": {"type": "string", "enum": list(TOOLS)}, "arguments": {"type": "object"}}}})
+    create_ui = tools.shortcut.register(ctx, runtime, settings, requester) if tools.shortcut else None
+    wired = False
+
+    def wire(app, adapter):
+        nonlocal wired
+        if wired:
+            raise RuntimeError("Only one Slack adapter is supported")
+        ui = create_ui(adapter) if create_ui else GatewayConnections(runtime, settings)
+        app.use(ui)
+        wired = True
+
+    ctx.register_platform_handler("slack", wire)
     return runtime

@@ -1,5 +1,6 @@
 """Native Slack reauthentication stays scoped to its authenticated requester."""
 import asyncio
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import sys
@@ -11,18 +12,20 @@ from unittest.mock import AsyncMock, Mock, patch
 from slack_bolt.request.async_request import AsyncBoltRequest
 from slack_bolt.response import BoltResponse
 
-from agentcore_core import host, vault_gateway
+from agentcore_core import vault_gateway
 from agentcore_core.connections import SlackIdentity
 from agentcore_core.slack_ui import NativeConnections
 from test_vault_gateway import settings
 
 
-class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
+class GatewayUIFixture(unittest.IsolatedAsyncioTestCase):
+    options = {}
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         gateway = types.ModuleType("gateway")
-        gateway.session_context = types.SimpleNamespace(_VAR_MAP={key: object() for key in (
+        gateway.session_context = types.SimpleNamespace(_VAR_MAP={key: ContextVar(key) for key in (
             "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SCOPE_ID", "HERMES_SESSION_USER_ID", "HERMES_CRON_SESSION")})
         self.enterContext(patch.dict(sys.modules, {"gateway": gateway}))
         self.sdk, sts, session, http = Mock(), Mock(), Mock(), Mock()
@@ -38,7 +41,7 @@ class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
         self.sdk.get_workload_access_token_for_user_id.return_value = {"workloadAccessToken": "private-workload"}
         self.sdk.get_resource_oauth2_token.return_value = {"accessToken": "private-existing"}
         http.post.return_value.status_code = 201
-        raw = settings()
+        raw = dict(settings(), **self.options)
         raw["data_dir"] = directory.name
         self.ctx = Mock()
         self.runtime = vault_gateway.enable(self.ctx, raw)
@@ -65,6 +68,8 @@ class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*list(ui.tasks))
         return result
 
+
+class ReauthenticationUITests(GatewayUIFixture):
     async def test_button_starts_one_forced_flow_then_refresh_and_tools_are_normal(self):
         await self.ui.home(self.client, self.alice)
         blocks = self.client.views_publish.call_args.kwargs["view"]["blocks"]
@@ -87,10 +92,16 @@ class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
         self.sdk.get_resource_oauth2_token.return_value = {"accessToken": "private-new"}
         await self.dispatch("hac:connect")
         self.assertEqual(self.runtime.status(self.alice), {"gateway": "connected"})
-        self.assertIn("result", self.runtime.execute(self.alice, "gateway", "getAccessibleAtlassianResources", {}))
+        handler = self.ctx.register_tool.call_args.kwargs["handler"]
+        context = sys.modules["gateway"].session_context
+        context._VAR_MAP["HERMES_SESSION_PLATFORM"].set("slack")
+        context._VAR_MAP["HERMES_SESSION_SCOPE_ID"].set("TTEST")
+        context._VAR_MAP["HERMES_SESSION_USER_ID"].set("UALICE")
+        self.assertIn("result", json.loads(await asyncio.to_thread(handler, {"action": "list"})))
         self.assertNotIn("forceAuthentication", self.sdk.get_resource_oauth2_token.call_args.kwargs)
         self.assertEqual(sum(c.kwargs.get("forceAuthentication", False) for c in self.sdk.get_resource_oauth2_token.call_args_list), 1)
-        self.assertEqual(set(self.ctx.register_tool.call_args.kwargs["schema"]["parameters"]["properties"]), {"tool", "arguments"})
+        self.ctx.register_tool.assert_called_once()
+        self.assertEqual(self.ctx.register_tool.call_args.kwargs["name"], "agentcore_gateway")
         self.sdk.complete_resource_token_auth.assert_not_called()
         self.next_listener.assert_not_awaited()
 
@@ -113,33 +124,6 @@ class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.get_resource_oauth2_token.call_args.kwargs["sessionUri"], self.uri)
         self.assertNotIn("forceAuthentication", self.sdk.get_resource_oauth2_token.call_args.kwargs)
 
-    async def test_message_and_tool_join_on_authenticated_slack_turn(self):
-        from contextvars import ContextVar
-        sc = sys.modules["gateway"].session_context
-        values = {"PLATFORM": "slack", "SCOPE_ID": "TTEST", "USER_ID": "UALICE",
-                  "CRON_SESSION": "", "CHAT_ID": "CTEST", "MESSAGE_ID": "21", "THREAD_ID": "20"}
-        sc._VAR_MAP = {"HERMES_SESSION_" + key: ContextVar(key) for key in values}
-        for key, value in values.items():
-            sc._VAR_MAP["HERMES_SESSION_" + key].set(value)
-        event = AsyncBoltRequest(body={"type": "event_callback", "team_id": "TTEST",
-            "event": {"type": "app_mention", "user": "UALICE", "channel": "CTEST", "ts": "21",
-                      "thread_ts": "20", "text": "Read TEST-123"}}, mode="socket_mode")
-        event.context.update(team_id="TTEST", authorize_result=True, client=self.client)
-        self.client.chat_postEphemeral = AsyncMock(return_value={"message_ts": "22"})
-        await self.ui.async_process(req=event, resp=BoltResponse(status=200), next=AsyncMock())
-        self.runtime.disconnect(self.alice, "gateway")
-        self.sdk.get_resource_oauth2_token.return_value = {"authorizationUrl": self.url, "sessionUri": self.uri}
-        handler = self.ctx.register_tool.call_args.kwargs["handler"]
-        result = json.loads(await asyncio.to_thread(handler, {"tool": "getAccessibleAtlassianResources",
-                                                            "arguments": {}}))
-        await asyncio.sleep(0)
-        self.assertEqual(result["status"], "action_required")
-        notice = self.client.chat_postEphemeral.call_args.kwargs
-        self.assertEqual((notice["user"], notice["channel"], notice["thread_ts"]), ("UALICE", "CTEST", "20"))
-        self.assertIn(self.url, json.dumps(notice["blocks"]))
-        self.assertNotIn(self.url, json.dumps(result))
-        self.assertNotIn("forceAuthentication", self.sdk.get_resource_oauth2_token.call_args.kwargs)
-
     async def test_unapproved_user_workspace_mismatch_and_untrusted_event_cannot_force(self):
         for kwargs in ({"user": "UOTHER"}, {"team": "TOTHER"}, {"trusted": False}):
             self.assertEqual((await self.dispatch("hac:reauthenticate", **kwargs)).status, 403)
@@ -154,3 +138,35 @@ class ReauthenticationUITests(unittest.IsolatedAsyncioTestCase):
         runtime.disconnect.assert_not_called()
         runtime.connect.assert_not_called()
         self.next_listener.assert_not_awaited()
+
+
+class IssueRetryUITests(GatewayUIFixture):
+    options = {"gateway_discovery": True, "jira_read_target": "Issues"}
+
+    async def test_message_and_tool_join_on_authenticated_slack_turn(self):
+        sc = sys.modules["gateway"].session_context
+        values = {"PLATFORM": "slack", "SCOPE_ID": "TTEST", "USER_ID": "UALICE",
+                  "CHAT_ID": "CTEST", "MESSAGE_ID": "21", "THREAD_ID": "20"}
+        sc._VAR_MAP.update({"HERMES_SESSION_" + key: ContextVar(key) for key in values})
+        for key, value in values.items():
+            sc._VAR_MAP["HERMES_SESSION_" + key].set(value)
+        event = AsyncBoltRequest(body={"type": "event_callback", "team_id": "TTEST",
+            "event": {"type": "app_mention", "user": "UALICE", "channel": "CTEST", "ts": "21",
+                      "thread_ts": "20", "text": "Read TEST-123"}}, mode="socket_mode")
+        event.context.update(team_id="TTEST", authorize_result=True, client=self.client)
+        self.client.chat_postEphemeral = AsyncMock(return_value={"message_ts": "22"})
+        await self.ui.async_process(req=event, resp=BoltResponse(status=200), next=AsyncMock())
+        self.runtime.disconnect(self.alice, "gateway")
+        self.sdk.get_resource_oauth2_token.return_value = {"authorizationUrl": self.url, "sessionUri": self.uri}
+        handlers = {c.kwargs["name"]: c.kwargs["handler"] for c in self.ctx.register_tool.call_args_list}
+        self.assertEqual(set(handlers), {"agentcore_jira_read", "agentcore_gateway"})
+        handler = handlers["agentcore_jira_read"]
+        result = json.loads(await asyncio.to_thread(handler, {"tool": "getAccessibleAtlassianResources",
+                                                            "arguments": {}}))
+        await asyncio.sleep(0)
+        self.assertEqual(result["status"], "action_required")
+        notice = self.client.chat_postEphemeral.call_args.kwargs
+        self.assertEqual((notice["user"], notice["channel"], notice["thread_ts"]), ("UALICE", "CTEST", "20"))
+        self.assertIn(self.url, json.dumps(notice["blocks"]))
+        self.assertNotIn(self.url, json.dumps(result))
+        self.assertNotIn("forceAuthentication", self.sdk.get_resource_oauth2_token.call_args.kwargs)

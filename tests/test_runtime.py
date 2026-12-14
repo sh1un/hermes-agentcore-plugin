@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+from agentcore_core.jira_tools import READ_ARGUMENTS
 from agentcore_core.connections import Store, SlackIdentity, ConnectionRejected
 from agentcore_core.runtime import Runtime, Provider
 
@@ -17,7 +18,7 @@ class RuntimeTests(unittest.TestCase):
         self.transport = Mock(return_value={"content": [{"type": "text", "text": "issue"}]})
         self.now = [0]
         self.runtime = Runtime(self.store, self.backend, self.transport,
-            [Provider("jira", "example", "https://example.com", ("read",))], lambda: self.now[0])
+            [Provider("jira", "example", "https://example.com", ("read",))], lambda: self.now[0], read_arguments=READ_ARGUMENTS)
         self.a, self.b = SlackIdentity("T123", "U123"), SlackIdentity("T123", "U456")
         self.response = {"authorizationUrl": "https://example.com/secret-url",
                          "sessionUri": "urn:ietf:params:oauth:request_uri:session"}

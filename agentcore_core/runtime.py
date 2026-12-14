@@ -35,7 +35,8 @@ class Pending:
 
 
 class Runtime:
-    def __init__(self, store, backend, transport, providers, clock=time.monotonic):
+    def __init__(self, store, backend, transport, providers, clock=time.monotonic, *, read_arguments=None):
+        self.read_arguments = read_arguments or {}
         self.store, self.backend, self.transport = store, backend, transport
         self.providers = {p.name: p for p in providers}
         self.clock = clock
@@ -133,12 +134,8 @@ class Runtime:
 
     def execute(self, identity, name, tool, arguments):
         # Explicit read-only allowlist. No caller-chosen host, subject or auth parameters.
-        allowed = {
-            "getAccessibleAtlassianResources": set(),
-            "getJiraIssue": {"cloudId", "issueIdOrKey"},
-        }
-        if (tool not in allowed or not isinstance(arguments, dict)
-                or set(arguments) != allowed[tool]
+        if (not isinstance(tool, str) or tool not in self.read_arguments or not isinstance(arguments, dict)
+                or set(arguments) != self.read_arguments[tool]
                 or any(not isinstance(v, str) or not v or len(v) > 256 for v in arguments.values())):
             return {"error": "invalid_arguments"}
         return self._dispatch(identity, name, tool, arguments)
@@ -173,7 +170,7 @@ class Runtime:
                 return self.store.dispatch(identity, name, generation, call)
             except ToolAuthorizationRequired:
                 return {"error": "tool_authorization_required",
-                        "message": "Jira / Atlassian authorization is required. Open Slack app Home > Tools Consent Portal, connect your account, then retry."}
+                        "message": "Tool authorization is required. Open Slack app Home > Tools Consent Portal, connect your account, then retry."}
             except ConnectionRejected:
                 return {"error": "connection_required", "message": "Use the app Home Connections page"}
             except Exception:

@@ -3,13 +3,16 @@ import json
 import tomllib
 
 
-TOOL = "agentcore_jira_read"
+GATEWAY = "agentcore_gateway"
 
 
-def report(config_file, config, registry, select_toolsets, definitions, *, discovery=False):
+def report(config_file, config, registry, select_toolsets, definitions, *, tools):
+    required = set(tools)
+    registered = {tool for tool in required if registry.get_entry(tool) is not None}
     result = {
         "configuration": "configured" if config_file else "missing",
-        "registered": registry.get_entry(TOOL) is not None,
+        "registered": bool(required) and registered == required,
+        "missing_registrations": sorted(required - registered),
         "slack_toolset_enabled": False,
         "slack_catalog_contains_tool": False,
         "scope": "current_process_and_profile_only",
@@ -20,10 +23,11 @@ def report(config_file, config, registry, select_toolsets, definitions, *, disco
     result["slack_toolset_enabled"] = "agentcore" in selected
     schemas = definitions(enabled_toolsets=selected, quiet_mode=True, skip_tool_search_assembly=True)
     names = {schema.get("function", {}).get("name") for schema in schemas}
-    result["slack_catalog_contains_tool"] = TOOL in names
-    if discovery:
-        result["discovery_registered"] = registry.get_entry("agentcore_gateway") is not None
-        result["discovery_visible"] = "agentcore_gateway" in names
+    result["slack_catalog_contains_tool"] = bool(required) and required <= names
+    result["missing_from_slack"] = sorted(required - names)
+    if GATEWAY in required:
+        result["discovery_registered"] = GATEWAY in registered
+        result["discovery_visible"] = GATEWAY in names
     return result
 
 
@@ -39,20 +43,27 @@ def run(ctx, args):
         from model_tools import get_tool_definitions
 
         path = ctx.get_config("config_file")
-        discovery = False
+        tools = ()
         if path:
             with open(path, "rb") as config_file:
-                discovery = bool(tomllib.load(config_file).get("gateway_tool_target"))
+                settings = tomllib.load(config_file)
+            if settings.get("mode") == "vault_gateway":
+                from .vault_gateway import configured_tools
+                tools = configured_tools(settings)
+            elif settings.get("mode", "direct") in ("direct", "portal"):
+                from .legacy import READ_TOOL
+                tools = (READ_TOOL,)
+            else:
+                raise ValueError("Unknown integration mode")
         result = report(path, load_config_readonly(), registry, _get_platform_tools,
-                        get_tool_definitions, discovery=discovery)
+                        get_tool_definitions, tools=tools)
     except Exception:
         # Host/parser errors can include config values, so do not print exceptions.
         print("AgentCore diagnostics failed. Check plugin startup logs without sharing credentials.")
         raise SystemExit(1) from None
     print(json.dumps(result, sort_keys=True))
     if not (result["configuration"] == "configured" and result["registered"]
-            and result["slack_toolset_enabled"] and result["slack_catalog_contains_tool"]
-            and result.get("discovery_registered", True) and result.get("discovery_visible", True)):
+            and result["slack_toolset_enabled"] and result["slack_catalog_contains_tool"]):
         print("Tool unavailable in this profile. Check the AgentCore config and Slack toolset selection.")
         raise SystemExit(1)
     print("Tool available in this process. A running chat can still have different profile or session settings.")

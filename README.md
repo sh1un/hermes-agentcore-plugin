@@ -2,12 +2,21 @@
 
 Hermes plugin for native Slack account linking and per-user AWS Bedrock AgentCore access
 
-## v0.2.0
+## Gateway tools
 
-Prepared in source: [`mode=vault_gateway`](docs/vault-gateway.md) uses AgentCore
-Identity for Cognito tokens and a separate platform service for browser Slack
-identity verification. **Refresh sign-in** reads the result; it cannot complete
-binding. See the [release notes](docs/releases/v0.2.0.md).
+Start with [the Vault Gateway configuration](examples/vault-gateway.toml).
+The plugin registers `agentcore_gateway` for the signed-in Slack user.
+It discovers tools across Gateway targets, reads their schemas and calls
+them by name. New targets need no changes in this plugin.
+
+**Upgrading from the read-only plugin?** Check your Gateway policies before
+updating. Discovery can expose write operations. See the [migration options](docs/vault-gateway.md#upgrading)
+and [acceptance tests](docs/gateway-acceptance.md).
+
+The optional `jira_read_target` adds an issue shortcut and Slack retry buttons.
+Other services use the same Gateway interface without service-specific settings.
+
+[Version 0.2.0 release notes](docs/releases/v0.2.0.md)
 
 ## Earlier MVP
 
@@ -52,15 +61,15 @@ uv run --no-project --python 3.14 --with-requirements tests/requirements.txt -m 
 Directory plugin layout uses `plugin.yaml` and `__init__.py` with `register(ctx)`
 `hermes agentcore doctor` checks the current profile's configuration, tool
 registration, Slack toolset selection, and uncollapsed model catalog. It exits
-with an error if `agentcore_jira_read` is unavailable, without printing config
+with an error if any configured tool is unavailable, without printing config
 values or requesting tokens. This is a local process check, not proof of what a
 running Gateway chat has loaded. `--discovery-only` checks directory-plugin
 discovery for image builds without runtime settings. OAuth actions run only
 through native Slack UI
 
 Vault Gateway opens its single-owner connection store only when a connection
-is used. Catalog discovery and doctor checks do not acquire the database lock
-or modify the active Gateway's connection state. Actual operations still require
+is used. Plugin registration and doctor checks leave the database closed.
+Listing tools opens the user's connection store. Actual operations still require
 exclusive ownership; this does not enable a second runtime to share a login.
 
 The host must authenticate Slack events before constructing a `SlackIdentity`
@@ -82,9 +91,9 @@ and your platform handles browser session binding. Hermes runs in your existing
 agent deployment and calls Gateway without a local callback listener.
 Start with [`examples/vault-gateway.toml`](examples/vault-gateway.toml).
 
-Gateway sign-in and Jira consent are separate. If a tool needs consent, the plugin
+Gateway sign-in and downstream service consent are separate. If a tool needs consent, the plugin
 returns `tool_authorization_required` with the fixed `authorization_portal_url`.
-Open that portal with the same account, connect Jira / Atlassian, and retry.
+Open that portal with the same account, connect the requested service, and retry.
 The plugin never forwards one-time OAuth URLs or state from Gateway errors.
 
 ## Host dependency compatibility
@@ -93,9 +102,9 @@ Image builds validate plugin pins against the pinned Hermes project, including i
 
 After validation, the image retains the plugin's source project metadata as `pyproject.build.toml`. The runtime payload is a prebuilt directory plugin, so Hermes does not treat it as a new source workspace or reinstall dependencies at startup. Builds reject a native doctor result that reports an out-of-sync environment.
 
-### Delegated Jira lookup
+## Optional Jira lookup
 
-A platform operator can enable `jira_agent_account_enabled = true` in a Vault Gateway
+Set `jira_read_target` to the personal Jira target first. An operator can then enable `jira_agent_account_enabled = true` in a Vault Gateway
 configuration after configuring a dedicated machine client and enforcing tool isolation on the shared Gateway. Set `jira_agent_account_client_secret_arn` to the machine client secret ARN. When a single-issue lookup
 requires Jira consent, the private Slack prompt offers **Connect my Jira** and
 **Use Agent’s Account**. After connecting, select **Retry lookup** to continue

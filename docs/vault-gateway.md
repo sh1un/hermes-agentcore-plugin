@@ -45,42 +45,79 @@ This mode needs no callback listener or inbound port on the agent.
 Open app Home and select **Sign in**. Complete Cognito login and the platform's
 browser identity check, then return to Home to see your sign-in status.
 Hermes checks the pending session and enables tool calls when Identity returns
-an access token. Authorize Jira separately in the consent portal using the same
-Cognito account.
+an access token. If a tool requires consent, connect its service in Tools Consent Portal
+using the same Cognito account.
 
 Each tool call retrieves a token from Identity and opens its own Gateway MCP
 connection. Keep scopes and custom parameters consistent between calls.
 Authorization links stay in native Slack UI; model tools receive no OAuth data.
 
 After a task restart, connect again to reuse the existing Vault grant. Sign out
-blocks local tool calls but does not revoke Cognito or Jira authorizations.
+blocks local tool calls but leaves provider authorizations in place.
 
-## Discover a personal Jira target
+## Discover Gateway tools
 
-Set a top-level key in the vault config, before any TOML tables:
+By default the plugin registers one tool, `agentcore_gateway`. No target name
+is required. A user can call the tools their Gateway session can see and the
+platform allows. The plugin never retries a write or switches identities.
 
-```toml
-gateway_tool_target = "ExampleJira"
+For example, two targets may both publish a tool named `search`.
+Use the full name to choose one.
+
+```json
+{"action":"list","limit":100}
 ```
 
-Use the exact name of a trusted Gateway target configured for user OAuth.
-Do not select a machine account target. The Gateway may expose additional
-tools after a sync, including writes. Review the target scopes and Gateway
-policy before enabling discovery. Omit this key to keep the original read helper.
+If the response contains `next_offset`, use it as `offset` in the next list request.
+The default page size is 100 names, with a maximum of 200. Each request reads
+the current catalog. Restart at offset zero if grants or targets change mid-list.
 
-The Slack toolset adds `agentcore_gateway`. Start with `{"action":"list"}`, then
-`{"action":"describe","tool":"getJiraIssue"}` to see the current input schema.
-Use `{"action":"call","tool":"getJiraIssue","arguments":{"cloudId":"example","issueIdOrKey":"TEST-123"}}`
-if that tool and those fields are available. Use unprefixed names.
+```jsonl
+{"action":"list","offset":100}
+{"action":"describe","tool":"Files___search"}
+{"action":"call","tool":"Files___search","arguments":{"query":"example"}}
+```
 
-Each operation lists the selected target using the current user's connection.
-Calls use that same MCP session and do not replay on failure. If a write times
-out, verify the change before trying again. The separate issue read helper uses
-the selected target and retains the private Slack retry flow.
+Use the input schema from `describe`. The plugin checks the exact tool name
+again in the caller's MCP session before sending the call. Check the outcome
+of an interrupted write before trying again.
 
-## Read a Jira issue from Slack
+Operators can hide extra targets from this client with
+`gateway_excluded_targets = ["Automation"]`. The existing machine target
+`AgentAccountJira` stays excluded even if the Jira extension is absent.
+Enforce access on the Gateway for every client.
 
-Ask for one issue by key, for example “Read TEST-123.” If sign-in is required,
+## Upgrading
+
+Review the grants on each target before upgrading. A Vault configuration
+without routing options now discovers all visible targets, including writes.
+Choose the configuration that matches the deployment. Set these keys at the
+top level of the TOML file, before any tables.
+
+| Goal | Settings |
+| --- | --- |
+| Discover the full catalog | Omit routing options or set `gateway_discovery = true` |
+| Add the Jira read shortcut and Slack retry buttons | Set `jira_read_target = "Issues"` to the personal target name |
+| Keep only the issue shortcut on a synchronized target | Set `gateway_discovery = false` and `jira_read_target = "Issues"` |
+| Keep short names for one target | Use `gateway_tool_target = "Files"` without `gateway_discovery`. Add `jira_read_target` with the same name only for an issue target. |
+
+Existing direct and portal clients keep their original behavior. If you used
+the original implicit read-only mapping and need to keep it, add this table at
+the end of your configuration and omit discovery and target options.
+
+```toml
+[tools]
+getAccessibleAtlassianResources = "JiraRovoTarget___getAccessibleAtlassianResources"
+getJiraIssue = "JiraRovoTarget___getJiraIssue"
+```
+
+Run `hermes agentcore doctor` after updating. It checks the configured tools
+in the local Slack profile. Follow the [acceptance checks](gateway-acceptance.md)
+to verify an actual deployment.
+
+## Optional Jira shortcut
+
+With the shortcut enabled, ask for one issue by key, for example “Read TEST-123.” If sign-in is required,
 the plugin sends a button in the DM or a private prompt in the channel. Select
 **Retry lookup** after browser verification. If Jira still needs authorization,
 select **Connect Jira**, then retry. The read resumes in the original conversation.
@@ -105,7 +142,7 @@ Gateway tools remain blocked locally until the new binding succeeds. If starting
 sign-in fails, retry **Sign in again**. Authorization links stay in Slack UI and
 are never returned to model tools.
 
-This does not revoke access tokens already issued, disconnect Jira in the consent
+This does not revoke access tokens already issued, disconnect downstream services in the consent
 portal, or guarantee a password prompt: browser SSO sessions may still be reused.
 See [Identity token storage](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity-authentication.html#automatic-refresh-token-storage)
 and the [API parameter](https://docs.aws.amazon.com/bedrock-agentcore/latest/APIReference/API_GetResourceOauth2Token.html).
@@ -149,5 +186,5 @@ from authenticated Slack context. Independent binding protects new authorization
 sessions; it cannot stop a compromised agent from retrieving existing tokens for
 users it is already allowed to represent. This remains a trusted-agent PoC.
 
-Verify login, refresh, revocation, user isolation, and Gateway/Jira calls in your
+Verify login, refresh, revocation, user isolation, and Gateway calls in your
 own deployment. Unit tests cover local behavior and mocked APIs.
