@@ -1,6 +1,4 @@
-# Replace these examples with settings supplied by your platform operator.
-# This mode runs in your existing agent and opens no inbound callback port.
-mode = "vault_gateway"
+# Replace the example values with your platform and Slack settings.
 region = "ap-southeast-1"
 workload = "example-hermes"
 credential_provider = "example-cognito"
@@ -11,10 +9,13 @@ gateway_url = "https://example-gateway.gateway.bedrock-agentcore.ap-southeast-1.
 portal_url = "https://portal.example.com"
 workspace_ids = ["TEXAMPLE"]
 allowed_users = ["UEXAMPLE"]
-# Ephemeral, private connection metadata. Do not share a SQLite DB across ECS tasks.
-data_dir = "/tmp/hermes-vault"
+# Use a private directory for each running instance.
+data_dir = "/tmp/hermes-agentcore-plugin"
 scopes = ["openid", "email", "profile", "aws.cognito.signin.user.admin", "example-platform/gateway.invoke"]
 
+# Optional. Hide entire targets from this client.
+# gateway_excluded_targets = ["Automation"]
+
 [custom_parameters]
-# Enable only when the platform's exported configuration includes this hint.
+# Set this only if your platform specifies an identity provider.
 # identity_provider = "Google"

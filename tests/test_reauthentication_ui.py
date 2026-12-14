@@ -12,10 +12,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from slack_bolt.request.async_request import AsyncBoltRequest
 from slack_bolt.response import BoltResponse
 
-from agentcore_core import vault_gateway
+from agentcore_core import gateway as plugin
 from agentcore_core.connections import SlackIdentity
-from agentcore_core.slack_ui import NativeConnections
-from test_vault_gateway import settings
+from test_gateway import settings
 
 
 class GatewayUIFixture(unittest.IsolatedAsyncioTestCase):
@@ -37,14 +36,14 @@ class GatewayUIFixture(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("boto3.Session", return_value=session))
         self.enterContext(patch("httpx.Client", return_value=http))
         self.enterContext(patch("agentcore_core.transport.call_mcp", return_value={"content": []}))
-        cleanup = self.enterContext(patch.object(vault_gateway.atexit, "register"))
+        cleanup = self.enterContext(patch.object(plugin.atexit, "register"))
         self.sdk.get_workload_access_token_for_user_id.return_value = {"workloadAccessToken": "private-workload"}
         self.sdk.get_resource_oauth2_token.return_value = {"accessToken": "private-existing"}
         http.post.return_value.status_code = 201
         raw = dict(settings(), **self.options)
         raw["data_dir"] = directory.name
         self.ctx = Mock()
-        self.runtime = vault_gateway.enable(self.ctx, raw)
+        self.runtime = plugin.enable(self.ctx, raw)
         self.addCleanup(cleanup.call_args.args[0])
         app = Mock()
         self.ctx.register_platform_handler.call_args.args[1](app, None)
@@ -58,8 +57,8 @@ class GatewayUIFixture(unittest.IsolatedAsyncioTestCase):
         self.url = "https://bedrock-agentcore.ap-southeast-1.amazonaws.com/identities/oauth2/authorize?request_uri=" + self.uri
         self.next_listener = AsyncMock(side_effect=AssertionError("Auth action reached the model"))
 
-    async def dispatch(self, action, *, user="UALICE", team="TTEST", trusted=True, ui=None):
-        ui = ui or self.ui
+    async def dispatch(self, action, *, user="UALICE", team="TTEST", trusted=True):
+        ui = self.ui
         request = AsyncBoltRequest(body={"type": "block_actions", "team": {"id": team},
             "user": {"id": user}, "actions": [{"action_id": action, "value": "gateway"}]}, mode="socket_mode")
         request.context.update(team_id="TTEST", authorize_result=True if trusted else None, client=self.client)
@@ -131,17 +130,14 @@ class ReauthenticationUITests(GatewayUIFixture):
         self.assertEqual(self.runtime.status(self.alice), {"gateway": "connected"})
         self.next_listener.assert_not_awaited()
 
-    async def test_legacy_middleware_does_not_treat_new_action_as_disconnect(self):
-        runtime = Mock(providers={"gateway": object()})
-        ui = NativeConnections(runtime, ["TTEST"])
-        self.assertEqual((await self.dispatch("hac:reauthenticate", ui=ui)).status, 403)
-        runtime.disconnect.assert_not_called()
-        runtime.connect.assert_not_called()
+    async def test_unsupported_actions_cannot_sign_out_a_user(self):
+        self.assertEqual((await self.dispatch("hac:code")).status, 403)
+        self.assertEqual(self.runtime.status(self.alice), {"gateway": "connected"})
         self.next_listener.assert_not_awaited()
 
 
 class IssueRetryUITests(GatewayUIFixture):
-    options = {"gateway_discovery": True, "jira_read_target": "Issues"}
+    options = {"jira_read_target": "Issues"}
 
     async def test_message_and_tool_join_on_authenticated_slack_turn(self):
         sc = sys.modules["gateway"].session_context

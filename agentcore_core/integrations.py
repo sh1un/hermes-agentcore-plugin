@@ -1,14 +1,19 @@
-"""Compatibility settings for optional shortcuts. Ordinary MCP targets need no entry here."""
+"""Keep optional shortcuts separate from Gateway tool discovery."""
 
-# Preserve isolation on existing shared Gateways, even without the Jira modules.
-LEGACY_MACHINE_TARGET = "AgentAccountJira"
-RESERVED_TARGETS = frozenset({LEGACY_MACHINE_TARGET})
+OPTIONAL_SETTINGS = frozenset({
+    "jira_read_target", "jira_agent_account_enabled", "jira_agent_account_client_secret_arn",
+    "jira_workflow_channels",
+})
+
+# The agent account must stay isolated even when the Jira extension is absent.
+AGENT_ACCOUNT_TARGET = "AgentAccountJira"
+RESERVED_TARGETS = frozenset({AGENT_ACCOUNT_TARGET})
 
 
-def select_shortcut(settings, discovery, target, excluded):
-    if "tools" in settings or "jira_read_target" in settings:
+def select_shortcut(settings, excluded):
+    if "jira_read_target" in settings:
         from .jira_tools import JiraShortcut
-        return JiraShortcut.from_settings(settings, discovery, target, excluded)
-    if settings.get("jira_agent_account_enabled") or settings.get("jira_workflow_channels"):
-        raise ValueError("Jira workflows require jira_read_target")
+        return JiraShortcut.from_settings(settings, excluded)
+    if OPTIONAL_SETTINGS.intersection(settings):
+        raise ValueError("Jira options require jira_read_target")
     return None

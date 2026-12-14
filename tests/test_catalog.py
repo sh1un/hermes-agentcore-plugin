@@ -11,8 +11,8 @@ from mcp import types as mcp
 from mcp.shared.exceptions import MCPError
 
 from agentcore_core.connections import SlackIdentity
-from agentcore_core.vault_gateway import enable, validate_settings
-from test_vault_gateway import settings
+from agentcore_core.gateway import enable, validate_settings
+from test_gateway import settings
 
 
 @asynccontextmanager
@@ -29,7 +29,7 @@ def page(*names, cursor=None):
 
 class CatalogFixture(unittest.TestCase):
     def setUp(self):
-        self.enable_catalog(gateway_tool_target="ExampleJira")
+        self.enable_catalog()
 
     def enable_catalog(self, **options):
         tmp = tempfile.TemporaryDirectory()
@@ -45,7 +45,7 @@ class CatalogFixture(unittest.TestCase):
         self.enterContext(patch("agentcore_core.host.task_identity", self.requester))
         self.enterContext(patch("boto3.client"))
         self.enterContext(patch("httpx.Client"))
-        self.enterContext(patch("agentcore_core.vault_gateway.atexit.register"))
+        self.enterContext(patch("agentcore_core.gateway.atexit.register"))
         self.enterContext(patch("mcp.client.streamable_http.streamable_http_client", streams))
         self.session = AsyncMock()
         self.session.initialize.return_value = types.SimpleNamespace(protocol_version="2025-11-25")
@@ -66,19 +66,19 @@ class CatalogFixture(unittest.TestCase):
 class CatalogTests(CatalogFixture):
     def test_list_across_pages_and_describe_without_private_metadata(self):
         self.session.list_tools.side_effect = [
-            page("Other___hidden", "ExampleJira___search", cursor="next"),
+            page("Files___open", "ExampleJira___search", cursor="next"),
             page("ExampleJira___createJiraIssue"), page("ExampleJira___search")]
         listing = json.loads(self.execute({"action": "list"}))
-        self.assertEqual(listing["result"]["tools"], ["createJiraIssue", "search"])
+        self.assertEqual(listing["result"]["tools"], ["ExampleJira___createJiraIssue", "ExampleJira___search", "Files___open"])
         self.assertEqual(self.session.list_tools.call_args_list[1].kwargs["params"].cursor, "next")
-        schema = json.loads(self.execute({"action": "describe", "tool": "search"}))
+        schema = json.loads(self.execute({"action": "describe", "tool": "ExampleJira___search"}))
         self.assertEqual(schema["result"]["inputSchema"], {"type": "object"})
         self.assertNotIn("not-for-model", str(schema))
         self.session.call_tool.assert_not_awaited()
 
     def test_new_write_tool_uses_current_session_once_and_rechecks_visibility(self):
         args = {"fields": {"summary": "example"}}
-        request = {"action": "call", "tool": "createJiraIssue", "arguments": args}
+        request = {"action": "call", "tool": "ExampleJira___createJiraIssue", "arguments": args}
         self.session.list_tools.side_effect = [page("ExampleJira___createJiraIssue"), page("Other___createJiraIssue")]
         value = self.execute(request)
         self.assertIn("result", json.loads(value))
@@ -92,7 +92,7 @@ class CatalogTests(CatalogFixture):
         self.session.call_tool.side_effect = [mcp.CallToolResult(content=[], is_error=False),
                                              mcp.CallToolResult(content=[], is_error=True)]
         args = {"cloudId": "site", "issueIdOrKey": "TEST-123"}
-        request = {"action": "call", "tool": "deleteJiraIssue", "arguments": args}
+        request = {"action": "call", "tool": "ExampleJira___deleteJiraIssue", "arguments": args}
         with patch("agentcore_core.jira_agent_account.read_card") as delegated:
             self.assertIn("result", json.loads(self.execute(request)))
             self.requester.return_value = self.bob
@@ -103,16 +103,25 @@ class CatalogTests(CatalogFixture):
         self.assertEqual([c.kwargs["headers"]["Authorization"] for c in self.http.call_args_list],
                          ["Bearer test-UALICE", "Bearer test-UBOB"])
 
-    def test_single_target_does_not_enable_a_shortcut(self):
+    def test_new_targets_appear_without_reconfiguration(self):
         self.assertIsNone(self.read)
+        self.session.list_tools.side_effect = [
+            page("Files___open"),
+            page("Files___open", "Chat___open"),
+            page("Files___open", "Chat___open"),
+        ]
+        self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"], ["Files___open"])
+        self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"],
+                         ["Chat___open", "Files___open"])
+        self.assertIn("result", self.execute({"action": "call", "tool": "Chat___open", "arguments": {}}))
+        self.session.call_tool.assert_awaited_once_with("Chat___open", {})
 
     def test_untrusted_routing_and_missing_identity(self):
-        for target in ["AgentAccountJira", "Example___Other", "", True]:
-            with self.assertRaises(ValueError):
-                validate_settings(dict(settings(), gateway_tool_target=target))
-        for request in [{"action": "list", "identity": "UBOB"}, {"action": "call", "tool": "Other___write", "arguments": {}},
-                        {"action": "call", "tool": "write"}, {"action": "describe", "tool": "../other"}]:
+        for request in [{"action": "list", "identity": "UBOB"}, {"action": "list", "target": "Files"},
+                        {"action": "call", "tool": "write", "arguments": {}},
+                        {"action": "call", "tool": "Files___write"}, {"action": "describe", "tool": "../other"}]:
             self.assertIn("invalid_arguments", self.execute(request))
+        self.requester.assert_not_called()
         self.requester.return_value = SlackIdentity("TTEST", "UOTHER")
         self.assertIn("identity_unavailable", self.execute({"action": "list"}))
         self.http.assert_not_called()
@@ -129,7 +138,7 @@ class CatalogTests(CatalogFixture):
 
     def test_incomplete_listing_and_failed_write_do_not_replay(self):
         self.session.list_tools.return_value = page(cursor="repeat")
-        request = {"action": "call", "tool": "editJiraIssue", "arguments": {}}
+        request = {"action": "call", "tool": "ExampleJira___editJiraIssue", "arguments": {}}
         self.assertIn("service_unavailable", self.execute(request))
         self.session.call_tool.assert_not_awaited()
         self.session.list_tools.return_value = page("ExampleJira___editJiraIssue")
@@ -144,16 +153,6 @@ class CatalogTests(CatalogFixture):
         self.assertIn("tool_authorization_required", response)
         self.session.call_tool.assert_not_awaited()
 
-
-class GatewayOnlyTests(CatalogFixture):
-    def setUp(self):
-        self.enable_catalog(gateway_discovery=True)
-
-    def test_gateway_without_issue_shortcut(self):
-        self.assertIsNone(self.read)
-        self.session.list_tools.return_value = page("Files___search")
-        self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"], ["Files___search"])
-
     def test_operator_configured_login_provider(self):
         validate_settings(dict(settings(), custom_parameters={"identity_provider": "ExampleSSO"}))
         with self.assertRaises(ValueError):
@@ -161,12 +160,12 @@ class GatewayOnlyTests(CatalogFixture):
 
     def test_no_implicit_jira_routing(self):
         with self.assertRaisesRegex(ValueError, "jira_read_target"):
-            validate_settings(dict(settings(), gateway_discovery=True, jira_agent_account_enabled=True))
+            validate_settings(dict(settings(), jira_agent_account_enabled=True))
 
 
-class SingleTargetShortcutTests(CatalogFixture):
+class JiraShortcutTests(CatalogFixture):
     def setUp(self):
-        self.enable_catalog(gateway_tool_target="ExampleJira", jira_read_target="ExampleJira")
+        self.enable_catalog(jira_read_target="ExampleJira")
 
     def test_retry_helper_uses_personal_target_and_stays_read_only(self):
         self.session.list_tools.return_value = page("ExampleJira___getJiraIssue")
@@ -174,11 +173,6 @@ class SingleTargetShortcutTests(CatalogFixture):
         self.assertIn("result", json.loads(self.read({"tool": "getJiraIssue", "arguments": args})))
         self.assertIn("invalid_arguments", self.read({"tool": "createJiraIssue", "arguments": args}))
         self.session.call_tool.assert_awaited_once_with("ExampleJira___getJiraIssue", args)
-
-
-class MultiTargetTests(CatalogFixture):
-    def setUp(self):
-        self.enable_catalog(gateway_discovery=True, jira_read_target="ExampleJira")
 
     def test_read_shortcut(self):
         self.session.list_tools.return_value = page("Other___getJiraIssue", "ExampleJira___getJiraIssue")
@@ -201,7 +195,22 @@ class MultiTargetTests(CatalogFixture):
             self.assertIn("invalid_arguments", self.execute(dict(request, tool=name)))
         self.session.call_tool.assert_awaited_once_with("Chat___search", {})
 
-    def test_ambiguous_config(self):
-        for options in ({"gateway_tool_target": "Files"}, {"jira_read_target": "AgentAccountJira"}):
-            with self.assertRaises(ValueError):
-                validate_settings(dict(settings(), gateway_discovery=True, **options))
+    def test_invalid_or_excluded_shortcut_target_is_rejected(self):
+        for target in ("AgentAccountJira", "Internal", "Example___Other", "", True):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                validate_settings(dict(settings(), jira_read_target=target, gateway_excluded_targets=["Internal"]))
+
+    def test_agent_account_requires_explicit_opt_in_and_well_formed_workflows(self):
+        config = dict(settings(), jira_read_target="Issues", jira_agent_account_enabled=True,
+                      jira_agent_account_client_secret_arn="example",
+                      jira_workflow_channels={"UAUTOMATION": "CALERTS"})
+        validate_settings(config)
+        for invalid in ({"jira_agent_account_enabled": False},
+                        {"jira_agent_account_enabled": "true"},
+                        {"jira_agent_account_client_secret_arn": ""},
+                        {"jira_workflow_channels": ["UAUTOMATION"]},
+                        {"jira_workflow_channels": {"*": "CALERTS"}},
+                        {"jira_workflow_channels": {"UAUTOMATION": "*"}},
+                        {"jira_workflow_channels": {"UAUTOMATION": None}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_settings(dict(config, **invalid))

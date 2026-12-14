@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from mcp import types as mcp
 
 from test_catalog import CatalogFixture, page, streams
-from test_vault_gateway import settings
+from test_gateway import settings
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,7 +25,7 @@ class StandaloneGatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             plugin = Path(directory) / "standalone"
             shutil.copytree(ROOT / "agentcore_core", plugin / "agentcore_core",
-                            ignore=shutil.ignore_patterns("jira*", "legacy.py", "portal*.py", "chat_retry.py", "__pycache__"))
+                            ignore=shutil.ignore_patterns("jira*", "chat_retry.py", "__pycache__"))
             shutil.copy(ROOT / "__init__.py", plugin)
             spec = importlib.util.spec_from_file_location("standalone", plugin / "__init__.py")
             entry = importlib.util.module_from_spec(spec)
@@ -49,7 +49,7 @@ class StandaloneGatewayTests(unittest.TestCase):
                 spec.loader.exec_module(entry)
                 ctx = Mock()
                 config = plugin / "config.toml"
-                sample = (ROOT / "examples/vault-gateway.toml").read_text()
+                sample = (ROOT / "examples/hermes-agentcore-plugin.toml").read_text()
                 original = tomllib.loads(sample)
                 config.write_text(sample.replace(json.dumps(original["data_dir"]), json.dumps(directory)))
                 self.assertEqual(tomllib.loads(config.read_text())["data_dir"], directory)
@@ -71,11 +71,11 @@ class StandaloneGatewayTests(unittest.TestCase):
                     ui.runtime.backend.token = Mock(return_value={"accessToken": "local-test"})
                     client = Mock(views_publish=AsyncMock())
                     self.assertIn("connection_required", call({"action": "list"}))
-                    asyncio.run(ui.action(client, user, "gateway", "hac:connect", None))
+                    asyncio.run(ui.action(client, user, "gateway", "hac:connect"))
                     self.assertIn("Files___search", call({"action": "list"}))
                     self.assertIn("inputSchema", call({"action": "describe", "tool": "Files___search"}))
                     self.assertIn("result", call({"action": "call", "tool": "Files___search", "arguments": {}}))
-                    asyncio.run(ui.action(client, user, "gateway", "hac:disconnect", None))
+                    asyncio.run(ui.action(client, user, "gateway", "hac:disconnect"))
                     self.assertIn("connection_required", call({"action": "list"}))
                     self.assertEqual(session.list_tools.await_count, 3)
                     session.call_tool.assert_awaited_once_with("Files___search", {})
@@ -94,7 +94,6 @@ class DefaultCatalogTests(CatalogFixture):
                          ["Chat___open", "Files___open"])
         self.assertIn("result", self.execute({"action": "call", "tool": "Chat___open", "arguments": {}}))
         self.session.call_tool.assert_awaited_once_with("Chat___open", {})
-
 
     def test_missing_consent_only_returns_fixed_portal(self):
         from mcp.shared.exceptions import MCPError
@@ -124,21 +123,20 @@ class RestrictedCatalogTests(CatalogFixture):
 
 class GatewayConfigurationTests(unittest.TestCase):
     def test_tool_contract(self):
-        from agentcore_core.vault_gateway import configured_tools
+        from agentcore_core.gateway import configured_tools
         gateway, shortcut = "agentcore_gateway", "agentcore_jira_read"
         for extra, expected in [
             ({}, (gateway,)),
-            ({"gateway_tool_target": "Files"}, (gateway,)),
-            ({"gateway_discovery": True, "jira_read_target": "Issues"}, (gateway, shortcut)),
-            ({"gateway_discovery": False, "jira_read_target": "Issues"}, (shortcut,)),
-            ({"gateway_tool_target": "Issues", "jira_read_target": "Issues"}, (gateway, shortcut)),
+            ({"jira_read_target": "Issues"}, (gateway, shortcut)),
         ]:
             with self.subTest(extra=extra):
                 self.assertEqual(configured_tools(dict(settings(), **extra)), expected)
 
     def test_conflicting_or_incomplete_configuration_fails_closed(self):
-        from agentcore_core.vault_gateway import validate_settings
+        from agentcore_core.gateway import validate_settings
         for options in [
+            {"mode": "direct"}, {"mode": "portal"}, {"mode": "vault_gateway"},
+            {"tools": {}}, {"gateway_tool_target": "Files"}, {"gateway_discovery": True},
             {"gateway_discovery": False}, {"gateway_discovery": "true"},
             {"gateway_excluded_targets": "Files"}, {"gateway_excluded_targets": [""]},
             {"gateway_excluded_targets": ["Internal"], "gateway_tool_target": "Internal"},

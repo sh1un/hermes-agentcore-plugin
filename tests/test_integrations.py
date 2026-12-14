@@ -1,7 +1,5 @@
 import asyncio
 from contextvars import ContextVar
-import json
-from pathlib import Path
 import sys
 import types
 import unittest
@@ -13,33 +11,32 @@ from slack_bolt.request.async_request import AsyncBoltRequest
 from slack_bolt.response import BoltResponse
 
 from agentcore_core.connections import SlackIdentity
-from agentcore_core.runtime import AgentCore, Provider
-from agentcore_core.slack_ui import NativeConnections
-from agentcore_core.host import task_identity, load_settings
+from agentcore_core.gateway import AgentCoreIdentity, Provider
+from agentcore_core.gateway_ui import GatewayConnections
+from agentcore_core.host import task_identity
 
 
 class AWSTests(unittest.TestCase):
     def test_sdk_shapes_and_subject(self):
         client = boto3.client("bedrock-agentcore", region_name="us-east-1",
                               aws_access_key_id="testing", aws_secret_access_key="testing")
-        backend = AgentCore(client, "us-east-1", "example", "https://example.com/oauth/agentcore/callback")
+        backend = AgentCoreIdentity(dict(region="us-east-1", workload="example",
+            return_url="https://example.com/oauth/agentcore/callback", custom_parameters={}),
+            Mock(return_value=Mock(client=Mock(return_value=client))), Mock())
         person = SlackIdentity("T123", "U123")
-        provider = Provider("jira", "example", "https://example.com", ("read",))
+        provider = Provider("gateway", "example", "https://example.com", ("read",))
         with Stubber(client) as stub:
             stub.add_response("get_workload_access_token_for_user_id", {"workloadAccessToken": "workload"},
                               {"workloadName": "example", "userId": person.subject})
             stub.add_response("get_resource_oauth2_token", {"accessToken": "token"},
                 {"workloadIdentityToken": "workload", "resourceCredentialProviderName": "example",
                  "scopes": ["read"], "oauth2Flow": "USER_FEDERATION",
-                 "resourceOauth2ReturnUrl": backend.return_url, "customState": "state"})
+                 "resourceOauth2ReturnUrl": backend.return_url, "customState": "state", "customParameters": {}})
             self.assertEqual(backend.token(person, provider, "state")["accessToken"], "token")
-            stub.add_response("complete_resource_token_auth", {},
-                              {"userIdentifier": {"userId": person.subject}, "sessionUri": "urn:session"})
-            backend.complete(person, "urn:session")
             stub.assert_no_pending_responses()
 
     def test_auth_url_allowlist(self):
-        backend = AgentCore(None, "us-east-1", "example", "https://example.com")
+        backend = AgentCoreIdentity(dict(region="us-east-1", workload="example", return_url="https://example.com"), None, None)
         backend.validate_url("https://bedrock-agentcore.us-east-1.amazonaws.com/identities/oauth2/authorize?x=1")
         for url in ["https://evil.example/identities/oauth2/authorize", "http://bedrock-agentcore.us-east-1.amazonaws.com/identities/oauth2/authorize"]:
             with self.assertRaises(ValueError):
@@ -47,6 +44,8 @@ class AWSTests(unittest.TestCase):
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    settings = {"workspace_ids": ["T123"], "allowed_users": ["U123"]}
+
     async def test_real_bolt_pipeline_consumes_home_before_catchall(self):
         import re
         from slack_bolt.async_app import AsyncApp
@@ -61,8 +60,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         async def catchall(event):
             await listener(event)
         runtime = Mock()
-        runtime.status.return_value = {"jira": "disconnected"}
-        ui = NativeConnections(runtime, ["T123"])
+        ui = GatewayConnections(runtime, self.settings)
         ui.home = AsyncMock()
         app.use(ui)
         req = AsyncBoltRequest(body={"type": "event_callback", "team_id": "T123",
@@ -74,7 +72,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         listener.assert_not_awaited()
 
     async def test_pasted_authorization_artifacts_are_not_forwarded(self):
-        ui = NativeConnections(Mock(), ["T123"])
+        ui = GatewayConnections(Mock(), self.settings)
         next_listener = AsyncMock()
         for text in ["HAC-example", "https://example.com/identities/oauth2/authorize?state=secret"]:
             req = AsyncBoltRequest(body={"event": {"type": "message", "text": text}}, mode="socket_mode")
@@ -84,16 +82,15 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_events_never_reach_model_listener(self):
         runtime = Mock()
-        runtime.providers = {"jira": None}
-        runtime.status.return_value = {"jira": "connected"}
-        ui = NativeConnections(runtime, ["T123"])
+        runtime.home_state.return_value = ("disconnected", None)
+        ui = GatewayConnections(runtime, self.settings)
         client = Mock()
         client.views_publish = AsyncMock()
         client.views_open = AsyncMock()
         bodies = [
             {"type": "event_callback", "team_id": "T123", "event": {"type": "app_home_opened", "user": "U123"}},
             {"type": "block_actions", "team": {"id": "T123"}, "user": {"id": "U123"},
-             "actions": [{"action_id": "hac:disconnect", "value": "jira"}]},
+             "actions": [{"action_id": "hac:disconnect", "value": "gateway"}]},
             {"type": "view_submission", "team": {"id": "T123"}, "user": {"id": "U123"},
              "view": {"callback_id": "hac:confirm", "private_metadata": "jira",
                       "state": {"values": {"code": {"code": {"value": "HAC-test"}}}}}},
@@ -107,10 +104,12 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             if ui.tasks:
                 await asyncio.gather(*list(ui.tasks))
         next_listener.assert_not_awaited()
-        runtime.confirm.assert_called_once_with(SlackIdentity("T123", "U123"), "jira", "HAC-test")
+        runtime.confirm.assert_not_called()
+        runtime.disconnect.assert_called_once_with(SlackIdentity("T123", "U123"), "gateway")
+        client.views_open.assert_not_awaited()
 
     async def test_ordinary_message_passes_through_and_spoof_fails(self):
-        ui = NativeConnections(Mock(), ["T123"])
+        ui = GatewayConnections(Mock(), self.settings)
         next_listener = AsyncMock(return_value=BoltResponse(status=200))
         req = AsyncBoltRequest(body={"event": {"type": "message", "text": "hello"}}, mode="socket_mode")
         await ui.async_process(req=req, resp=BoltResponse(status=200), next=next_listener)
@@ -135,7 +134,3 @@ class HostTests(unittest.TestCase):
             finally:
                 for variable, token in tokens:
                     variable.reset(token)
-
-    def test_example_is_valid(self):
-        settings, providers = load_settings(Path(__file__).parents[1] / "examples/agentcore.toml")
-        self.assertEqual(len(providers), 1)

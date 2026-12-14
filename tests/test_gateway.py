@@ -13,28 +13,28 @@ from botocore.validate import validate_parameters
 
 from agentcore_core.jira_tools import READ_ARGUMENTS
 from agentcore_core.connections import Store, SlackIdentity, ConnectionRejected
-from agentcore_core.vault_gateway import CognitoVault, GatewayRuntime, Provider, validate_settings
+from agentcore_core.gateway import AgentCoreIdentity, GatewayRuntime, Provider, validate_settings
 from agentcore_core.transport import ToolAuthorizationRequired
 
 
 SCOPES = ("openid", "email", "profile", "aws.cognito.signin.user.admin", "example-platform/gateway.invoke")
 
 def settings():
-    return validate_settings(dict(mode="vault_gateway", region="ap-southeast-1", workload="example-hermes",
+    return validate_settings(dict(region="ap-southeast-1", workload="example-hermes",
         credential_provider="example-cognito", agent_role_arn="arn:aws:iam::123456789012:role/example-hermes-access",
         binding_api_url="https://bindingapi.execute-api.ap-southeast-1.amazonaws.com/bindings/requests",
         return_url="https://bindingapi.execute-api.ap-southeast-1.amazonaws.com/oauth/agentcore/callback",
         gateway_url="https://example-gateway.gateway.bedrock-agentcore.ap-southeast-1.amazonaws.com/mcp",
         portal_url="https://portal.example", workspace_ids=["TTEST"], allowed_users=["UALICE", "UBOB"],
-        data_dir="/tmp/hermes-vault", scopes=list(SCOPES), custom_parameters={"identity_provider": "Google"}))
+        data_dir="/tmp/hermes-agentcore-plugin", scopes=list(SCOPES), custom_parameters={"identity_provider": "Google"}))
 
 
-class VaultBackendTests(unittest.TestCase):
+class IdentityTests(unittest.TestCase):
     def setUp(self):
         self.session, self.http = Mock(), Mock()
         self.client = self.session.client.return_value
         self.client.get_workload_access_token_for_user_id.return_value = {"workloadAccessToken": "private-workload"}
-        self.backend = CognitoVault(settings(), Mock(return_value=self.session), self.http)
+        self.backend = AgentCoreIdentity(settings(), Mock(return_value=self.session), self.http)
         self.person = SlackIdentity("TTEST", "UALICE")
         self.provider = Provider("gateway", settings()["credential_provider"], settings()["gateway_url"], SCOPES)
 
@@ -90,8 +90,7 @@ class VaultBackendTests(unittest.TestCase):
         self.assertTrue(call.kwargs["headers"]["Authorization"].startswith("AWS4-HMAC-SHA256"))
         self.assertIn("execute-api", call.kwargs["headers"]["Authorization"])
         self.assertEqual(json.loads(call.kwargs["content"]), {"user_id": self.person.subject, "session_uri": uri, "state": "a" * 43})
-        with self.assertRaises(ConnectionRejected):
-            self.backend.complete(self.person, uri)
+        self.assertFalse(hasattr(self.backend, "complete"))
         self.client.complete_resource_token_auth.assert_not_called()
 
     def test_scopes_come_from_operator_configuration(self):
@@ -112,7 +111,7 @@ class VaultBackendTests(unittest.TestCase):
         for key, value in [("binding_role_arn", "arn:aws:iam::123456789012:role/binder"),
                            ("return_url", "https://other.example/oauth/agentcore/callback"),
                            ("gateway_url", "https://mcp.atlassian.com/v1/mcp/authv2"),
-                           ("custom_parameters", {"userId": "other"}), ("allowed_users", [])]:
+                           ("custom_parameters", {"userId": "other"}), ("allowed_users", []), ("data_dir", 123)]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_settings(dict(settings(), **{key: value}))
 
@@ -121,7 +120,7 @@ class GatewayRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.store = Store(Path(self.tmp.name) / "state.sqlite", "vault-test", frozenset({"gateway"}))
+        self.store = Store(Path(self.tmp.name) / "state.sqlite", "gateway-test", frozenset({"gateway"}))
         self.addCleanup(self.store.close)
         self.backend = Mock()
         self.transport = Mock(return_value={"content": [{"text": "issue data"}]})
@@ -253,15 +252,35 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertEqual(result["error"], "connection_required")
         self.assertNotIn("private-url", json.dumps(result))
         self.assertEqual(self.runtime.status(self.alice), {"gateway": "disconnected"})
-        with self.assertRaises(ConnectionRejected):
-            self.runtime.callback("session", "state")
-        with self.assertRaises(ConnectionRejected):
-            self.runtime.confirm(self.alice, "gateway", "code")
+        self.assertFalse(hasattr(self.runtime, "callback"))
+        self.assertFalse(hasattr(self.runtime, "confirm"))
+
+    def test_shortcut_rejects_writes_and_identity_arguments(self):
+        for tool, arguments in [
+            ("deleteIssue", {}),
+            ("getJiraIssue", {"cloudId": "site", "issueIdOrKey": "TEST-1", "userId": "other"}),
+        ]:
+            with self.subTest(tool=tool):
+                self.assertEqual(self.runtime.execute(self.alice, "gateway", tool, arguments),
+                                 {"error": "invalid_arguments"})
+        self.backend.token.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_storage_contains_no_authorization_artifacts(self):
+        self.backend.token.return_value = {"authorizationUrl": self.url, "sessionUri": self.uri}
+        self.runtime.connect(self.alice, "gateway")
+        state = self.backend.register_binding.call_args.args[2]
+        self.backend.token.return_value = {"accessToken": "test-access-token"}
+        self.runtime.connect(self.alice, "gateway")
+        data = b"".join(file.read_bytes() for file in Path(self.tmp.name).glob("state.sqlite*"))
+        self.assertTrue(data)
+        for artifact in [self.url, self.uri, state, "test-access-token"]:
+            self.assertNotIn(artifact.encode(), data)
 
 
 class HostTests(unittest.TestCase):
-    def test_mode_uses_agent_role_and_never_starts_a_callback_server(self):
-        from agentcore_core import host, vault_gateway, callback
+    def test_gateway_uses_agent_role_and_platform_binding(self):
+        from agentcore_core import host, gateway
         from unittest.mock import AsyncMock
         fake_gateway = types.ModuleType("gateway")
         fake_gateway.session_context = types.SimpleNamespace(_VAR_MAP={k: object() for k in (
@@ -274,21 +293,18 @@ class HostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"gateway": fake_gateway}), \
                 patch("boto3.client", return_value=sts), patch("boto3.Session", return_value=session), \
                 patch("httpx.Client", return_value=http), patch.object(host, "task_identity", return_value=SlackIdentity("TTEST", "UALICE")), \
-                patch.object(callback, "start_callback") as callback_server, patch.object(vault_gateway.atexit, "register") as close, \
+                patch.object(gateway.atexit, "register") as close, \
                 patch("agentcore_core.transport.call_mcp", return_value={"content": []}) as mcp, \
-                patch.object(vault_gateway, "Store", wraps=vault_gateway.Store) as store_factory:
+                patch.object(gateway, "Store", wraps=gateway.Store) as store_factory:
             raw = settings()
             raw["data_dir"] = directory
-            config = Path(directory) / "vault.toml"
+            config = Path(directory) / "hermes-agentcore-plugin.toml"
             lines = [f"{k} = {json.dumps(v)}" for k, v in raw.items() if not isinstance(v, dict)]
             lines += ["[custom_parameters]", 'identity_provider = "Google"']
-            # The static mapping is an explicit opt-in to the old read-only contract.
-            lines += ["[tools]", 'getJiraIssue = "JiraRovoTarget___getJiraIssue"',
-                      'getAccessibleAtlassianResources = "JiraRovoTarget___getAccessibleAtlassianResources"']
             config.write_text("\n".join(lines))
             runtime = host.enable(ctx, config)
             ctx.register_tool.assert_called_once()
-            self.assertEqual(ctx.register_tool.call_args.kwargs["name"], "agentcore_jira_read")
+            self.assertEqual(ctx.register_tool.call_args.kwargs["name"], "agentcore_gateway")
             store_factory.assert_not_called()
             try:
                 app = Mock()
@@ -299,11 +315,10 @@ class HostTests(unittest.TestCase):
                 store_factory.assert_called_once()
                 self.assertNotIn("hac:code", json.dumps(client.views_publish.call_args.kwargs))
                 runtime.connect(SlackIdentity("TTEST", "UALICE"), "gateway")
-                result = json.loads(ctx.register_tool.call_args.kwargs["handler"]({"tool": "getJiraIssue", "arguments": {"cloudId": "site", "issueIdOrKey": "TEST-1"}}))
+                result = json.loads(ctx.register_tool.call_args.kwargs["handler"]({"action": "list"}))
                 self.assertIn("result", result)
-                self.assertEqual(mcp.call_args.args[2], "JiraRovoTarget___getJiraIssue")
+                self.assertEqual(mcp.call_args.args[2].action, "list")
                 self.assertEqual(sts.assume_role.call_args.kwargs["RoleArn"], raw["agent_role_arn"])
-                callback_server.assert_not_called()
                 sdk.complete_resource_token_auth.assert_not_called()
                 with self.assertRaises(ValueError):
                     ui.identity({"team_id": "TTEST", "user": "UOTHER"}, {"team_id": "TTEST", "authorize_result": True})

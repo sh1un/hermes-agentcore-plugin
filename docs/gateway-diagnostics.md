@@ -1,32 +1,44 @@
 # Gateway diagnostics
 
-`gateway_request_failed` does not prove that a user needs to reconnect
-Only a missing local login produces `sign_in_required`
+Run `hermes agentcore doctor` in the affected Hermes profile. It checks
+configuration, tool registration and Slack toolset selection. During an
+image build, `hermes agentcore doctor --discovery-only` checks that Hermes
+can discover the plugin without runtime settings.
 
-The `agentcore.gateway` operator logger emits `gateway_diagnostic` records for
-connect, initialize, call_tool and result filtering
-Allowed metadata includes HTTP status, integer RPC code, a UUID-shaped AWS
-request ID and a known negotiated MCP version
-Request IDs are available only when AWS returns the matching response header
+A successful local check does not prove that an existing chat has loaded
+the tool. Verify the running image and profile, then try a read-only request
+from Slack.
 
-The logger never serializes request arguments, headers, URLs, tokens, user
-identity, raw exceptions or response bodies
-These records are not returned to the LLM
-OAuth callbacks and native account connection actions are unchanged
+## Check the container image
 
-After a failed Slack read, an operator can inspect only these records on the host
+If Hermes reports an out-of-sync install, compare the plugin requirements
+with the Hermes project's pinned packages and lockfile overrides. Rebuild
+the image with compatible versions. The [runtime image build](../.ci/hermes-plugin/Dockerfile)
+runs the host dependency check and installs the plugin in the same environment
+as Hermes.
 
-```bash
-sudo docker logs --since 5m YOUR_HERMES_CONTAINER 2>&1 |
-  grep 'gateway_diagnostic'
+## Find the failing step
+
+Look for `gateway_diagnostic` records from the `agentcore.gateway` logger
+around the time of the request. For a local Docker deployment, run
+
+```sh
+docker logs --since 5m YOUR_HERMES_CONTAINER 2>&1 | grep 'gateway_diagnostic'
 ```
 
-An initialize failure means tools/call has not run
-A call_tool failure is not sufficient to distinguish IAM, downstream availability
-or delegated authorization without further evidence
-A filter rejection means the result was withheld at the model boundary
-Do not enable SDK HTTP debug logging or send raw Gateway DEBUG responses to a model
+| Stage | What to check |
+| --- | --- |
+| `connect` | Can the host reach the configured Gateway endpoint? |
+| `initialize` | Did the client and Gateway negotiate a supported MCP version? A failure here precedes any tool call. |
+| `list_tools` | Does the current user see the expected target and qualified tool name? Check policy and local target exclusions. |
+| `call_tool` | Check both HTTP status and the MCP result. HTTP 200 can carry an RPC error. |
+| `filter` | The plugin withheld a result. Check the reported error before trying a smaller read. |
 
-Gateway protocol configuration and the actually negotiated protocol are separate
-checks, neither a READY control-plane status nor a Connected portal status proves
-that a delegated Jira call succeeds
+When the plugin returns `tool_authorization_required`, open **Tools Consent
+Portal** and connect the downstream service with the same account. A generic
+failure alone gives no evidence that the user should reconnect. If a write
+may have reached the service, verify its outcome before repeating it.
+
+The diagnostic logger records stage and outcome. It can include HTTP status,
+integer RPC code, AWS request ID and negotiated MCP version. Keep OAuth links,
+tokens, request headers, raw responses and SDK debug logs out of chat.

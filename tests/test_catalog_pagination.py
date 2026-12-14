@@ -7,21 +7,7 @@ from agentcore_core.catalog import CatalogRequest, discover, register_catalog
 from test_catalog import CatalogFixture, page
 
 
-class SingleTargetPaginationTests(CatalogFixture):
-    def setUp(self):
-        self.enable_catalog(gateway_tool_target="Files")
-
-    def test_single_target_configuration_keeps_short_names(self):
-        self.assertIsNone(self.read)
-        self.session.list_tools.return_value = page("Files___edit", "Chat___read", "Files___list")
-        self.assertEqual(json.loads(self.execute({"action": "list", "limit": 1})),
-                         {"result": {"tools": ["edit"], "next_offset": 1}})
-
-
 class CatalogPaginationTests(CatalogFixture):
-    def setUp(self):
-        self.enable_catalog(gateway_discovery=True)
-
     def test_large_list_can_be_read_in_order_without_exceeding_result_limit(self):
         names = ["Files___" + "x" * 118 + str(i).zfill(4) for i in range(515)]
         self.assertGreater(len(json.dumps(names)), 65536)
@@ -87,16 +73,16 @@ class ExcludedTargetsTests(unittest.IsolatedAsyncioTestCase):
         session = AsyncMock()
         session.list_tools.return_value = page("Automation___read", "Files___list")
         excluded = frozenset({"Automation"})
-        request = CatalogRequest(None, "list", excluded_targets=excluded, limit=1)
+        request = CatalogRequest("list", excluded_targets=excluded, limit=1)
         self.assertEqual(await discover(session, request), {"tools": ["Files___list"]})
-        for target, name in [(None, "Automation___read"), ("Automation", "read")]:
+        for name in ["Automation___read", "read"]:
             for action in ["describe", "call"]:
-                request = CatalogRequest(target, action, name, excluded_targets=excluded)
+                request = CatalogRequest(action, name, excluded_targets=excluded)
                 self.assertEqual(await discover(session, request), {"error": "tool_unavailable"})
 
     def test_registration_exposes_only_public_paging_options_and_rejects_excluded_calls(self):
         ctx, runtime, requester = Mock(), Mock(), Mock()
-        register_catalog(ctx, None, requester, runtime, excluded_targets=frozenset({"Automation"}))
+        register_catalog(ctx, requester, runtime, excluded_targets=frozenset({"Automation"}))
         registration = ctx.register_tool.call_args.kwargs
         properties = registration["schema"]["parameters"]["properties"]
         self.assertEqual(set(properties), {"action", "tool", "arguments", "offset", "limit"})

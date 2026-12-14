@@ -23,23 +23,5 @@ def task_identity(workspaces):
 def enable(ctx, config_file):
     with open(config_file, "rb") as f:
         raw = tomllib.load(f)
-    if raw.get("mode") == "vault_gateway":
-        from .vault_gateway import enable as enable_vault_gateway
-        return enable_vault_gateway(ctx, raw)
-    if raw.get("mode") == "portal":
-        return enable_portal(ctx, raw)
-    if raw.get("mode", "direct") != "direct":
-        raise ValueError("Unknown integration mode")
-    from .legacy import enable_direct
-    return enable_direct(ctx, config_file)
-
-
-# Existing callers import these helpers from host.
-def load_settings(path):
-    from .legacy import load_settings as load_direct
-    return load_direct(path)
-
-
-def enable_portal(ctx, raw):
-    from .legacy import enable_portal as start_portal
-    return start_portal(ctx, raw)
+    from .gateway import enable as enable_gateway
+    return enable_gateway(ctx, raw)

@@ -47,14 +47,8 @@ def run(ctx, args):
         if path:
             with open(path, "rb") as config_file:
                 settings = tomllib.load(config_file)
-            if settings.get("mode") == "vault_gateway":
-                from .vault_gateway import configured_tools
-                tools = configured_tools(settings)
-            elif settings.get("mode", "direct") in ("direct", "portal"):
-                from .legacy import READ_TOOL
-                tools = (READ_TOOL,)
-            else:
-                raise ValueError("Unknown integration mode")
+            from .gateway import configured_tools
+            tools = configured_tools(settings)
         result = report(path, load_config_readonly(), registry, _get_platform_tools,
                         get_tool_definitions, tools=tools)
     except Exception:

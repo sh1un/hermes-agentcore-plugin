@@ -3,7 +3,6 @@ import asyncio
 import json
 
 from .gateway_ui import GatewayConnections
-from .slack_ui import NativeConnections
 
 
 def register_jira_shortcut(ctx, runtime, settings, requester, shortcut):
@@ -19,7 +18,7 @@ def register_jira_shortcut(ctx, runtime, settings, requester, shortcut):
                 try:
                     event = body.get("event", {})
                     if event.get("type") == "app_mention" and settings.get("jira_workflow_channels"):
-                        sender = NativeConnections.identity(self, body, req.context)
+                        sender = self.installation_identity(body, req.context)
                         bot_user_id = req.context.get("bot_user_id")
                         if workflow_mention(settings, sender, event, bot_user_id):
                             from slack_bolt.response import BoltResponse

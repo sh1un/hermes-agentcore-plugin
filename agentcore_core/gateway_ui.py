@@ -1,24 +1,83 @@
-"""Slack App Home for the platform-managed sign-in flow."""
+"""Slack native middleware, consumed before conversation listeners and history."""
 import asyncio
 from weakref import WeakValueDictionary
 
-from .slack_ui import NativeConnections
+from slack_bolt.middleware.async_middleware import AsyncMiddleware
+from slack_bolt.response import BoltResponse
+
+from .connections import SlackIdentity
 
 
-class GatewayConnections(NativeConnections):
-    connection_actions = NativeConnections.connection_actions | {"hac:reauthenticate"}
+class GatewayConnections(AsyncMiddleware):
+    connection_actions = frozenset({"hac:connect", "hac:reauthenticate", "hac:disconnect"})
+
+    def __init__(self, runtime, settings):
+        self.runtime = runtime
+        self.settings = settings
+        self.workspaces = frozenset(settings["workspace_ids"])
+        self.tasks = set()
+        self.watchers = {}
+        self.publish_locks = WeakValueDictionary()
+
+    def installation_identity(self, body, context):
+        team = body.get("team_id") or body.get("team", {}).get("id")
+        user = body.get("user")
+        user = user.get("id") if isinstance(user, dict) else user
+        user = user or body.get("event", {}).get("user")
+        # Bolt middleware has already authenticated the installation. Reject mismatch.
+        if (team not in self.workspaces or context.get("team_id") != team
+                or not context.get("authorize_result")):
+            raise ValueError("Untrusted installation")
+        return SlackIdentity(team, user)
 
     def identity(self, body, context):
-        identity = super().identity(body, context)
+        identity = self.installation_identity(body, context)
         if identity.member not in self.settings["allowed_users"]:
             raise ValueError("Unapproved Slack member")
         return identity
 
-    def __init__(self, runtime, settings):
-        super().__init__(runtime, settings["workspace_ids"])
-        self.settings = settings
-        self.watchers = {}
-        self.publish_locks = WeakValueDictionary()
+    async def async_process(self, *, req, resp, next):
+        body = req.body
+        # Consume recognizable auth artifacts pasted into ordinary chat locally.
+        text = body.get("event", {}).get("text", "")
+        if isinstance(text, str) and ("HAC-" in text or "identities/oauth2/authorize" in text):
+            return BoltResponse(status=200, body="")
+        home = body.get("event", {}).get("type") == "app_home_opened"
+        actions = body.get("actions", [])
+        action = actions[0] if actions else {}
+        aid = action.get("action_id", "")
+        view = body.get("view", {})
+        if body.get("type") == "view_submission" and view.get("callback_id", "").startswith("hac:"):
+            return BoltResponse(status=200, body="")
+        if not home and not aid.startswith("hac:"):
+            return await next()
+        try:
+            identity = self.identity(body, req.context)
+            if len(self.tasks) >= 32:
+                raise ValueError("Busy")
+            client = req.context["client"]
+            if home:
+                work = self.home(client, identity)
+            elif aid == "hac:open":
+                return BoltResponse(status=200, body="")
+            else:
+                name = action.get("value")
+                if body.get("type") != "block_actions" or name != "gateway" or aid not in self.connection_actions:
+                    raise ValueError("Invalid action")
+                work = self.action(client, identity, name, aid)
+            task = asyncio.create_task(self.safe(work))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return BoltResponse(status=200, body="")
+        except Exception:
+            return BoltResponse(status=403, body="Connection action rejected")
+
+    async def safe(self, work):
+        try:
+            await work
+        except Exception:
+            # Never let Slack/Bolt serialize exceptions containing OAuth data.
+            pass
 
     async def watch(self, client, pending):
         delay = 3
@@ -40,7 +99,7 @@ class GatewayConnections(NativeConnections):
             if self.watchers.get(pending.identity) is asyncio.current_task():
                 self.watchers.pop(pending.identity)
 
-    async def home(self, client, identity, notice="", url=None, active=None):
+    async def home(self, client, identity, notice=""):
         lock = self.publish_locks.setdefault(identity, asyncio.Lock())
         async with lock:
             await self.publish_home(client, identity, notice)
@@ -85,7 +144,7 @@ class GatewayConnections(NativeConnections):
         elif not pending and current and current is not asyncio.current_task():
             current.cancel()
 
-    async def action(self, client, identity, name, action, trigger):
+    async def action(self, client, identity, name, action):
         try:
             if action == "hac:connect":
                 await asyncio.to_thread(self.runtime.connect, identity, name)

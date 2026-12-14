@@ -7,7 +7,7 @@ import logging
 import re
 import time
 
-from .jira_tools import AGENT_ACCOUNT_TARGET
+from .integrations import AGENT_ACCOUNT_TARGET
 from .transport import call_mcp
 
 

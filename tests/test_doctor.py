@@ -1,5 +1,6 @@
 """Exercise unavailable-tool diagnostics without credentials or a Hermes runtime."""
 from contextlib import redirect_stdout
+from pathlib import Path
 from io import BytesIO, StringIO
 import json
 import sys
@@ -76,7 +77,8 @@ class DoctorCommandTests(unittest.TestCase):
         path = "/private/settings.toml"
         ctx = Mock()
         ctx.get_config.return_value = path
-        stream = BytesIO((settings + '\nsecret = "must-not-appear"').encode())
+        sample = (Path(__file__).resolve().parents[1] / "examples/hermes-agentcore-plugin.toml").read_text()
+        stream = BytesIO((settings + "\n" + sample + '\nidentity_provider = "must-not-appear"').encode())
         output = StringIO()
         code = 0
         with patch.dict(sys.modules, modules), patch("builtins.open", return_value=stream), redirect_stdout(output):
@@ -86,16 +88,17 @@ class DoctorCommandTests(unittest.TestCase):
                 code = exc.code
         self.assertNotIn("must-not-appear", output.getvalue())
         self.assertNotIn(path, output.getvalue())
-        return code, json.loads(output.getvalue().splitlines()[1])
+        line = output.getvalue().splitlines()[1]
+        return code, json.loads(line) if line.startswith("{") else None
 
-    def test_default_vault_profile_checks_only_the_gateway(self):
+    def test_default_profile_checks_only_the_gateway(self):
         gateway = ("agentcore_gateway",)
-        code, result = self.invoke('mode = "vault_gateway"', gateway, gateway)
+        code, result = self.invoke('', gateway, gateway)
         self.assertEqual(code, 0)
         self.assertTrue(result["discovery_visible"])
 
     def test_configured_shortcut_must_be_registered_and_visible(self):
-        settings = 'mode = "vault_gateway"\ngateway_discovery = true\njira_read_target = "Example"'
+        settings = 'jira_read_target = "Example"'
         gateway = ("agentcore_gateway",)
         both = gateway + ("agentcore_jira_read",)
         for registered, visible in [(gateway, both), (both, gateway), (both, both)]:
@@ -109,9 +112,7 @@ class DoctorCommandTests(unittest.TestCase):
                 self.assertTrue(result["discovery_registered"])
                 self.assertTrue(result["discovery_visible"])
 
-    def test_legacy_modes_do_not_load_vault_configuration(self):
-        shortcut = ("agentcore_jira_read",)
-        for mode in ["direct", "portal"]:
-            code, result = self.invoke(f'mode = "{mode}"', shortcut, shortcut)
-            self.assertEqual(code, 0)
-            self.assertNotIn("discovery_visible", result)
+    def test_unsupported_configuration_is_reported_without_values(self):
+        code, result = self.invoke('mode = "direct"', (), ())
+        self.assertEqual(code, 1)
+        self.assertIsNone(result)

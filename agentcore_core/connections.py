@@ -95,10 +95,7 @@ class Store:
         return self._transition(identity, name, "connecting")
 
     def complete_verified(self, identity: SlackIdentity, name: str, generation: int):
-        """Only a trusted callback/confirmation service may call this method.
-
-        This is not OAuth verification and must never be exposed as a model tool.
-        """
+        """Record successful token retrieval for the current sign-in generation."""
         with self._lock, self.db:
             changed = self.db.execute("""UPDATE connections SET state='connected'
                 WHERE namespace=? AND subject=? AND name=?

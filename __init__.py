@@ -13,7 +13,7 @@ def register(ctx):
 
     ctx.register_cli_command(
         name="agentcore",
-        help="Inspect the experimental AgentCore plugin",
+        help="Check AgentCore registration and Slack tool visibility",
         setup_fn=setup,
         handler_fn=doctor,
     )
