@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .catalog import CatalogRequest, validate_target
-from .integrations import RESERVED_TARGETS, select_shortcut
+from .integrations import select_shortcut
 
 
 class ReadShortcut(Protocol):
@@ -31,5 +31,5 @@ def resolve_tools(settings):
         raise ValueError("gateway_excluded_targets must be a list")
     for name in exclusions:
         validate_target(name)
-    excluded = frozenset(exclusions) | RESERVED_TARGETS
+    excluded = frozenset(exclusions)
     return GatewayTools(excluded, select_shortcut(settings, excluded))

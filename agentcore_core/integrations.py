@@ -1,13 +1,12 @@
 """Keep optional shortcuts separate from Gateway tool discovery."""
 
 OPTIONAL_SETTINGS = frozenset({
-    "jira_read_target", "jira_agent_account_enabled", "jira_agent_account_client_secret_arn",
-    "jira_workflow_channels",
+    "jira_read_target", "jira_agent_account_enabled", "jira_agent_account_client_secret_id",
+    "jira_workflow_channels", "jira_agent_account_blocked_subjects",
 })
 
 # The agent account must stay isolated even when the Jira extension is absent.
-AGENT_ACCOUNT_TARGET = "AgentAccountJira"
-RESERVED_TARGETS = frozenset({AGENT_ACCOUNT_TARGET})
+AGENT_ACCOUNT_PREFIX = "AgentAccountJira"
 
 
 def select_shortcut(settings, excluded):

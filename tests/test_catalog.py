@@ -182,7 +182,7 @@ class JiraShortcutTests(CatalogFixture):
 
     def test_cross_target(self):
         self.session.list_tools.side_effect = [
-            page("Files___search", "AgentAccountJira___getJiraIssue", cursor="next"),
+            page("Files___search", "AgentAccountJira-alpha___getJiraIssue", cursor="next"),
             page("Chat___search"), page("Files___search"), page("Chat___search"),
             page("Files___search")]
         self.assertEqual(json.loads(self.execute({"action": "list"}))["result"]["tools"],
@@ -191,23 +191,23 @@ class JiraShortcutTests(CatalogFixture):
         request = {"action": "call", "tool": "Chat___search", "arguments": {}}
         self.assertIn("result", json.loads(self.execute(request)))
         self.assertIn("tool_unavailable", self.execute(request))
-        for name in ["search", "AgentAccountJira___getJiraIssue"]:
+        for name in ["search", "AgentAccountJira-alpha___getJiraIssue", "AgentAccountJira-beta___getJiraIssue"]:
             self.assertIn("invalid_arguments", self.execute(dict(request, tool=name)))
         self.session.call_tool.assert_awaited_once_with("Chat___search", {})
 
     def test_invalid_or_excluded_shortcut_target_is_rejected(self):
-        for target in ("AgentAccountJira", "Internal", "Example___Other", "", True):
+        for target in ("AgentAccountJira", "AgentAccountJira-beta", "Internal", "Example___Other", "", True):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 validate_settings(dict(settings(), jira_read_target=target, gateway_excluded_targets=["Internal"]))
 
     def test_agent_account_requires_explicit_opt_in_and_well_formed_workflows(self):
         config = dict(settings(), jira_read_target="Issues", jira_agent_account_enabled=True,
-                      jira_agent_account_client_secret_arn="example",
+                      jira_agent_account_client_secret_id="example",
                       jira_workflow_channels={"UAUTOMATION": "CALERTS"})
         validate_settings(config)
         for invalid in ({"jira_agent_account_enabled": False},
                         {"jira_agent_account_enabled": "true"},
-                        {"jira_agent_account_client_secret_arn": ""},
+                        {"jira_agent_account_client_secret_id": ""},
                         {"jira_workflow_channels": ["UAUTOMATION"]},
                         {"jira_workflow_channels": {"*": "CALERTS"}},
                         {"jira_workflow_channels": {"UAUTOMATION": "*"}},

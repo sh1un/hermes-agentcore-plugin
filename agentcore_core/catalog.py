@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import json
 import re
 
+from .integrations import AGENT_ACCOUNT_PREFIX
+
 
 DEFAULT_LIMIT = 100
 # At most 231 ASCII characters per qualified name. Keep responses below 64 KiB.
@@ -27,7 +29,7 @@ def valid_catalog_name(name, excluded_targets=frozenset()):
     if not isinstance(name, str):
         return False
     owner, separator, operation = name.partition("___")
-    return bool(separator and owner not in excluded_targets
+    return bool(separator and owner not in excluded_targets and not owner.startswith(AGENT_ACCOUNT_PREFIX)
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,99}", owner)
                 and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", operation))
 

@@ -7,7 +7,7 @@ import logging
 import re
 import time
 
-from .integrations import AGENT_ACCOUNT_TARGET
+from .integrations import AGENT_ACCOUNT_PREFIX
 from .transport import call_mcp
 
 
@@ -37,12 +37,12 @@ def workflow_mention(settings, identity, event, bot_user_id):
             and settings.get("jira_workflow_channels", {}).get(identity.member) == event["channel"])
 
 
-def approved_subject(session, token, policy):
+def approved_subject(session, token, policy, blocked):
     user = session.client("cognito-idp").get_user(AccessToken=token)
     subject = next(a["Value"] for a in user["UserAttributes"] if a["Name"] == "sub")
     payload = token.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    if (not subject or subject in policy["blocked"]
+    if (not subject or subject in blocked
             or claims.get("sub") != subject or claims.get("iss") != policy["issuer"]
             or claims.get("token_use") != "access" or claims.get("client_id") != policy["user_client_id"]
             or policy["user_scope"] not in claims.get("scope", "").split()):
@@ -62,7 +62,7 @@ def read_card(runtime, policy, key):
     token = response.json()["access_token"]
     if not isinstance(token, str) or not token:
         raise PermissionError("Machine authorization failed")
-    result = call_mcp(runtime.providers["gateway"], token, f"{AGENT_ACCOUNT_TARGET}___getJiraIssue", {
+    result = call_mcp(runtime.providers["gateway"], token, f"{policy['target']}___getJiraIssue", {
         "cloudId": policy["cloud_id"], "issueIdOrKey": key, "fields": ["summary", "status"]})
     if result.get("isError"):
         raise ValueError("Delegated lookup failed")
@@ -121,7 +121,7 @@ def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
         raise PermissionError("Unapproved workflow")
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key, re.ASCII)
             or backend.settings.get("jira_agent_account_enabled") is not True
-            or identity.workspace not in backend.settings["workspace_ids"]
+            or backend.settings["workspace_ids"] != [identity.workspace]
             or (not workflow and identity.member not in backend.settings["allowed_users"])
             or not re.fullmatch(r"[CDG][A-Z0-9]+", channel)
             or not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", timestamp)
@@ -129,15 +129,19 @@ def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
             or (not workflow and runtime.store.status(identity, "gateway").state != "connected")):
         raise PermissionError("Delegation unavailable")
     session = backend.session_factory()
-    secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_agent_account_client_secret_arn"])
+    secret = session.client("secretsmanager").get_secret_value(SecretId=backend.settings["jira_agent_account_client_secret_id"])
     policy = json.loads(secret["SecretString"])
-    if (policy["enabled"] is not True or policy["workspace"] != identity.workspace
-            or "issues" in policy or "members" in policy):
+    expected = {"target", "cloud_id", "issuer", "user_client_id", "user_scope",
+                "token_endpoint", "client_id", "client_secret", "scope"}
+    if (not isinstance(policy, dict) or policy.keys() != expected
+            or not all(isinstance(value, str) and value.strip() for value in policy.values())
+            or not re.fullmatch(AGENT_ACCOUNT_PREFIX + r"-[a-z][a-z0-9-]{0,23}", policy["target"])):
         raise PermissionError("Delegation unavailable")
     actor = {"trigger": "workflow_mention"}
     if not workflow:
         token = backend.token(identity, runtime.providers["gateway"])["accessToken"]
-        actor = {"dm_recipient": identity.member, "cognito_sub": approved_subject(session, token, policy)}
+        blocked = backend.settings.get("jira_agent_account_blocked_subjects", [])
+        actor = {"dm_recipient": identity.member, "cognito_sub": approved_subject(session, token, policy, blocked)}
     origin = [identity.workspace, identity.member, channel, timestamp]
     request_id = hashlib.sha256(json.dumps(origin).encode()).hexdigest()
     audit = {
@@ -145,7 +149,7 @@ def lookup(runtime, identity, event, key, *, workflow_bot_user_id=None):
         "workspace": identity.workspace, "member": identity.member, "channel": channel,
         "message": timestamp, **actor,
         "issue_key": key, "cloud_id": policy["cloud_id"],
-        "target": AGENT_ACCOUNT_TARGET, "credential_source": "agent_account",
+        "target": policy["target"], "credential_source": "agent_account",
     }
     record_outcome(audit, "started")
     try:

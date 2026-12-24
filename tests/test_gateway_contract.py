@@ -142,7 +142,7 @@ class GatewayConfigurationTests(unittest.TestCase):
             {"gateway_excluded_targets": ["Internal"], "gateway_tool_target": "Internal"},
             {"gateway_excluded_targets": ["Internal"], "jira_read_target": "Internal"},
             {"gateway_tool_target": "Files", "jira_read_target": "Issues"},
-            {"jira_agent_account_enabled": True, "jira_agent_account_client_secret_arn": "example"},
+            {"jira_agent_account_enabled": True, "jira_agent_account_client_secret_id": "example"},
             {"jira_workflow_channels": {"UEXAMPLE": "CEXAMPLE"}},
         ]:
             with self.subTest(options=options), self.assertRaises(ValueError):

@@ -37,11 +37,11 @@ class DelegationPolicyTests(unittest.TestCase):
         self.event = {"channel": "C1", "ts": f"{time.time()-1:.6f}"}
         backend = self.runtime.backend
         backend.settings = {"jira_agent_account_enabled": True, "workspace_ids": ["T1"], "allowed_users": ["U1"],
-                            "jira_agent_account_client_secret_arn": "secret"}
+                            "jira_agent_account_client_secret_id": "secret"}
         backend.region = "us-east-1"
         self.runtime.providers = {"gateway": Mock()}
         self.runtime.store.status.return_value.state = "connected"
-        self.policy = {"enabled": True, "workspace": "T1", "blocked": [],
+        self.policy = {"target": "AgentAccountJira-alpha",
                        "cloud_id": "site", "issuer": "issuer", "user_scope": "scope",
                        "user_client_id": "user",
                        "client_id": "machine", "client_secret": "test", "scope": "delegated/read",
@@ -68,17 +68,35 @@ class DelegationPolicyTests(unittest.TestCase):
             audit, card = self.lookup()
         self.assertEqual(card, {"key": "QA-1", "summary": "A", "status": "Open"})
         _, token, tool, args = self.mcp.call_args.args
-        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira___getJiraIssue", "QA-1"))
+        self.assertEqual((token, tool, args["issueIdOrKey"]), ("machine-token", "AgentAccountJira-alpha___getJiraIssue", "QA-1"))
         self.assertEqual(audit["member"], "U1")
         self.assertIn(audit["request_id"], logs.output[0])
         self.assertNotIn("machine-token", logs.output[0])
 
+    def test_secret_selects_agent_target(self):
+        self.policy["target"] = "AgentAccountJira-beta"
+        audit, _ = self.lookup()
+        self.assertEqual(audit["target"], "AgentAccountJira-beta")
+        self.assertEqual(self.mcp.call_args.args[2], "AgentAccountJira-beta___getJiraIssue")
+
     def test_fail_closed_before_dispatch(self):
-        for change in ({"enabled": False}, {"members": {}}, {"members": {"U1": "other"}},
+        for change in ({"enabled": False}, {"client_id": ""}, {"client_secret": None},
                        {"blocked": ["subject"]}, {"issues": {}}, {"workspace": "T2"}):
             with self.subTest(change=change), patch.dict(self.policy, change), self.assertRaises(PermissionError):
                 self.lookup()
         self.mcp.assert_not_called()
+
+    def test_agent_owns_workspace_and_subject_restrictions(self):
+        for target in (None, "Personal", "AgentAccountJira", "AgentAccountJira-alpha___other"):
+            with patch.dict(self.policy, target=target), self.assertRaises(PermissionError):
+                self.lookup()
+        settings = self.runtime.backend.settings
+        for change in ({"workspace_ids": ["T2"]}, {"workspace_ids": ["T1", "T2"]},
+                       {"jira_agent_account_blocked_subjects": ["subject"]}):
+            with patch.dict(settings, change), self.assertRaises(PermissionError):
+                self.lookup()
+        self.mcp.assert_not_called()
+        self.assertEqual(self.lookup()[1]["key"], "QA-1")
 
     def test_jira_controls_issue_security(self):
         self.issue["fields"]["security"] = {"name": "Engineering"}
