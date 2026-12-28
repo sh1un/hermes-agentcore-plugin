@@ -97,6 +97,26 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(result["discovery_visible"])
 
+    def test_disabled_guardrail_does_not_require_hooks(self):
+        gateway = ("agentcore_gateway",)
+        code, result = self.invoke('guardrail = { enabled = false }', gateway, gateway)
+        self.assertEqual(code, 0)
+        self.assertFalse(result["guardrail_enabled"])
+        self.assertNotIn("guardrail_ready", result)
+
+    def test_guardrail_must_run_before_formatters(self):
+        from agentcore_core import guardrail
+        manager = Mock()
+        manager.iter_hook_callbacks.return_value = [guardrail.register_guardrail]
+        gateway = ("agentcore_gateway",)
+        with patch.dict(sys.modules, {"hermes_cli.plugins": SimpleNamespace(get_plugin_manager=lambda: manager)}):
+            for callbacks, expected in [([], 1), ([report, guardrail.register_guardrail], 1),
+                                        ([guardrail.register_guardrail, report], 0)]:
+                manager.held_transforms.return_value = callbacks
+                code, result = self.invoke('guardrail = { id = "example123", version = "1" }', gateway, gateway)
+                self.assertEqual(code, expected)
+                self.assertEqual(result["guardrail_ready"], expected == 0)
+
     def test_configured_shortcut_must_be_registered_and_visible(self):
         settings = 'jira_read_target = "Example"'
         gateway = ("agentcore_gateway",)

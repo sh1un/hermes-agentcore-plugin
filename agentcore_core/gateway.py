@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from .catalog import CatalogRequest, register_catalog
 from .connections import LazyStore, Store, SlackIdentity
 from .gateway_config import resolve_tools
+from .guardrail import guardrail_enabled, register_guardrail, validate_guardrail
 from .identity import AgentCoreIdentity
 from .integrations import OPTIONAL_SETTINGS
 from .runtime import GatewayRuntime, Provider
@@ -20,7 +21,7 @@ def _validate(raw):
     s = dict(raw)
     required = ("region", "workload", "credential_provider", "agent_role_arn", "return_url",
                 "binding_api_url", "gateway_url", "portal_url", "workspace_ids", "allowed_users", "data_dir", "scopes")
-    optional = OPTIONAL_SETTINGS | {"custom_parameters", "gateway_excluded_targets"}
+    optional = OPTIONAL_SETTINGS | {"custom_parameters", "gateway_excluded_targets", "guardrail"}
     if s.keys() - set(required) - optional:
         raise ValueError("Unsupported plugin settings. Check examples/hermes-agentcore-plugin.toml")
     if any(not s.get(key) for key in required):
@@ -61,6 +62,8 @@ def _validate(raw):
             or any(not isinstance(scope, str) or not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]{1,256}", scope) for scope in scopes)
             or len(set(scopes)) != len(scopes)):
         raise ValueError("Configure explicit OAuth scopes supplied by the platform operator")
+    if "guardrail" in s:
+        validate_guardrail(s["guardrail"])
     return s, resolve_tools(s)
 
 
@@ -101,6 +104,12 @@ def enable(ctx, raw):
             def get_credentials(self):
                 return session.get_credentials()
         return Session()
+
+    if guardrail_enabled(settings):
+        # Use the host task role directly. No per-message STS call or user credentials.
+        bedrock = boto3.client("bedrock-runtime", region_name=settings["region"],
+                               config=Config(connect_timeout=1, read_timeout=4, retries={"total_max_attempts": 1}))
+        register_guardrail(ctx, bedrock, settings["guardrail"])
 
     http = httpx.Client(timeout=10, follow_redirects=False, trust_env=False)
     store = LazyStore(lambda: Store(Path(settings["data_dir"]).expanduser() / "connections.sqlite",

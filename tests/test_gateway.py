@@ -279,6 +279,34 @@ class GatewayRuntimeTests(unittest.TestCase):
 
 
 class HostTests(unittest.TestCase):
+    def test_guardrail_switch_controls_bedrock_and_stream_hold(self):
+        from agentcore_core.gateway import enable
+        fake_gateway = types.ModuleType("gateway")
+        fake_gateway.session_context = types.SimpleNamespace(_VAR_MAP={k: object() for k in (
+            "HERMES_SESSION_PLATFORM", "HERMES_SESSION_SCOPE_ID", "HERMES_SESSION_USER_ID", "HERMES_CRON_SESSION")})
+        policy = {"id": "example123", "version": "1"}
+        for config, active in [(None, False), ({"enabled": False}, False), (dict(policy, enabled=False), False),
+                               (policy, True), (dict(policy, enabled=True), True)]:
+            raw = settings()
+            if config is not None:
+                raw["guardrail"] = config
+            ctx = Mock()
+            with self.subTest(config=config), patch.dict(sys.modules, {"gateway": fake_gateway}), patch(
+                    "boto3.client") as client, patch("httpx.Client"), patch("atexit.register"):
+                enable(ctx, raw)
+                services = [call.args[0] for call in client.call_args_list]
+                self.assertEqual("bedrock-runtime" in services, active)
+                self.assertEqual(ctx.register_hook.call_count, 2 if active else 0)
+                if active:
+                    self.assertTrue(ctx.register_hook.call_args.kwargs["hold_stream"])
+                ctx.register_tool.assert_called_once()
+
+    def test_invalid_guardrail_switch_fails_configuration(self):
+        for cfg in ({"enabled": "false"}, {"enabled": 0}, {"enabled": True}, {"enable": False}):
+            with self.subTest(config=cfg), self.assertRaises(ValueError):
+                validate_settings(dict(settings(), guardrail=cfg))
+
+
     def test_gateway_uses_agent_role_and_platform_binding(self):
         from agentcore_core import host, gateway
         from unittest.mock import AsyncMock

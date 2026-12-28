@@ -44,6 +44,7 @@ def run(ctx, args):
 
         path = ctx.get_config("config_file")
         tools = ()
+        settings = {}
         if path:
             with open(path, "rb") as config_file:
                 settings = tomllib.load(config_file)
@@ -51,11 +52,27 @@ def run(ctx, args):
             tools = configured_tools(settings)
         result = report(path, load_config_readonly(), registry, _get_platform_tools,
                         get_tool_definitions, tools=tools)
+        from . import guardrail
+        result["guardrail_enabled"] = guardrail.guardrail_enabled(settings)
+        if result["guardrail_enabled"]:
+            from hermes_cli.plugins import get_plugin_manager
+            manager = get_plugin_manager()
+            held = manager.held_transforms()
+            # Hermes selects the first non-empty reply. A formatter ahead of
+            # the guardrail could replace a block notice with unchecked text.
+            result["guardrail_ready"] = bool(
+                held and held[0].__module__ == guardrail.__name__
+                and any(fn.__module__ == guardrail.__name__
+                        for fn in manager.iter_hook_callbacks("pre_llm_call"))
+            )
     except Exception:
         # Host/parser errors can include config values, so do not print exceptions.
         print("AgentCore diagnostics failed. Check plugin startup logs without sharing credentials.")
         raise SystemExit(1) from None
     print(json.dumps(result, sort_keys=True))
+    if result.get("guardrail_ready") is False:
+        print("Guardrail hooks missing or a reply formatter runs first.")
+        raise SystemExit(1)
     if not (result["configuration"] == "configured" and result["registered"]
             and result["slack_toolset_enabled"] and result["slack_catalog_contains_tool"]):
         print("Tool unavailable in this profile. Check the AgentCore config and Slack toolset selection.")

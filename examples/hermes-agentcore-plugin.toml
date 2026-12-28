@@ -19,3 +19,13 @@ scopes = ["openid", "email", "profile", "aws.cognito.signin.user.admin", "exampl
 [custom_parameters]
 # Set this only if your platform specifies an identity provider.
 # identity_provider = "Google"
+
+# Optional prompt-attack checks on Slack and scheduled agent turns.
+# Grant bedrock:ApplyGuardrail to the runtime role. Use a published version.
+# Holding final replies disables streaming for the active Hermes profile.
+# Omit this section or set enabled = false to skip both checks and the stream hold.
+# An existing section without enabled stays active. Restart Hermes after editing.
+# [guardrail]
+# enabled = true
+# id = "example123"
+# version = "1"
